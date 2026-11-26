@@ -258,7 +258,7 @@ local Core = (function()
                 host=host and host:lower()
                 if #url<=1200 and not url:find("[%c%s]") and host
                     and (host=="rbxcdn.com" or host:match("^[%w%-%.]+%.rbxcdn%.com$")) then
-                    return {userId=userId,kind="fullBody",url=url}
+                    return {userId=userId,kind="headshot",url=url}
                 end
             end
         end
@@ -1184,6 +1184,11 @@ local Core = (function()
             if weight and weight == weight and weight >= 0 and weight < math.huge then
                 row.minWeight = math.min(row.minWeight or weight, weight)
                 row.maxWeight = math.max(row.maxWeight or weight, weight)
+                if options.CollectRecords then
+                    local weightKey = string.format("%.17g", weight)
+                    row.weightCounts = row.weightCounts or {}
+                    row.weightCounts[weightKey] = (row.weightCounts[weightKey] or 0) + qty
+                end
             end
             if uid then table.insert(row.instances, tostring(uid)) end
             if result.items then
@@ -1268,6 +1273,7 @@ local Core = (function()
             local target = groups[row.key]
             if not target then
                 target = table.clone(row); target.instances = table.clone(row.instances); target.paths = {path}
+                if row.weightCounts then target.weightCounts = table.clone(row.weightCounts) end
                 groups[row.key] = target; table.insert(result.rows, target)
             else
                 target.qty += row.qty; target.records += row.records
@@ -1275,6 +1281,12 @@ local Core = (function()
                 if target.icon == "" then target.icon = row.icon end
                 if row.minWeight then target.minWeight = math.min(target.minWeight or row.minWeight, row.minWeight) end
                 if row.maxWeight then target.maxWeight = math.max(target.maxWeight or row.maxWeight, row.maxWeight) end
+                if row.weightCounts then
+                    target.weightCounts = target.weightCounts or {}
+                    for weight, quantity in pairs(row.weightCounts) do
+                        target.weightCounts[weight] = (target.weightCounts[weight] or 0) + quantity
+                    end
+                end
                 if rowUUID then table.insert(target.instances, rowUUID) end
                 if #target.paths < 5 then table.insert(target.paths, path) end
             end
@@ -2553,11 +2565,10 @@ local Core = (function()
     end
     function M.tradeOfferMatches(summary, slots, requireUnitQuantity)
         if not summary or summary.scopeMatches ~= true then return false, "Peserta sesi tidak cocok" end
-        if summary.localTokens ~= 0 or summary.targetTokens ~= 0 then return false, "Offer token berubah" end
+        if summary.localTokens ~= 0 or type(summary.targetTokens) ~= "number" then return false, "Offer token belum sesuai rencana" end
         local own, other = summary.localOffer, summary.targetOffer
         if not own or not other or not own.itemsAvailable or not other.itemsAvailable or own.truncated or other.truncated
             or own.unmapped ~= 0 or other.unmapped ~= 0 then return false, "Offer belum dapat diperiksa lengkap" end
-        if other.cards ~= 0 then return false, "Offer target berubah; rencana ini untuk mengirim item" end
         local expected, seen = {}, {}
         for _, slot in ipairs(slots) do
             if expected[slot.sourceUUID] then return false, "UUID berulang dalam satu sesi" end
@@ -2575,6 +2586,42 @@ local Core = (function()
         end
         if own.cards ~= #slots then return false, "Jumlah kartu offer berbeda dari rencana" end
         return true
+    end
+    function M.tradeConfirmationAction(summary, tracker, now, serverNow, countdown, waitForTarget)
+        local parts = {tostring(summary.lastModifiedTime), tostring(summary.localTokens), tostring(summary.targetTokens)}
+        for _, offer in ipairs({summary.localOffer, summary.targetOffer}) do
+            if not offer or not offer.itemsAvailable or offer.truncated or offer.unmapped ~= 0 then return "wait" end
+            for _, item in ipairs(offer.items) do
+                table.insert(parts, item.itemType .. "/" .. item.sourceUUID .. "/" .. tostring(item.quantity))
+            end
+            table.insert(parts, "|")
+        end
+        local key = table.concat(parts, "\0")
+        if tracker.offerKey ~= key then
+            tracker.offerKey = key
+            tracker.readyRequested, tracker.confirmRequested, tracker.unconfirmedSlots = nil, nil, nil
+            tracker.phase = "offer"
+        end
+        if summary.localConfirmed == true then tracker.confirmRequested = tracker.confirmRequested or now end
+        if summary.localReady == true then tracker.readyRequested = nil end
+        if tracker.readyRequested and now - tracker.readyRequested > 10 then return nil, "SetReady belum terverifikasi" end
+        if tracker.confirmRequested and summary.localConfirmed == false and now - tracker.confirmRequested > 10 then
+            return nil, "ConfirmTrade belum terverifikasi"
+        end
+        if type(summary.lastModifiedTime) ~= "number" or serverNow < summary.lastModifiedTime + countdown then return "wait" end
+        if waitForTarget and summary.targetReady ~= true then return "wait" end
+        if summary.localReady == false and not tracker.readyRequested then
+            tracker.readyRequested = now
+            tracker.phase = "ready"
+            return "ready"
+        end
+        if summary.localReady == true and summary.targetReady == true and summary.playersReady == true
+            and summary.localConfirmed == false and not tracker.confirmRequested then
+            tracker.confirmRequested = now
+            tracker.phase = "confirmation"
+            return "confirm"
+        end
+        return "wait"
     end
     function M.tradeSessionSummary(data, localUserId, targetUserId, channel)
         -- Shape observed in the supplied TradeController, not the personal inventory channel.
@@ -3210,6 +3257,8 @@ local state = {
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
     playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.16",
+    localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
+    localTradePanelVersion = 2,
 }
 if reuse then
     state.bag = previous.bag; Core.bagReindex(state.bag, state.catalog)
@@ -3289,7 +3338,9 @@ state.SetRecorderControls = function() end
 
 state.Close = function()
     if not state.alive then return end
+    if state.Potion then state.Potion:Close() end
     if state.StopAutoTrade then pcall(state.StopAutoTrade, "Collector ditutup") end
+    if state.RestoreTradeClient then state.RestoreTradeClient() end
     state.alive = false
 
     local running = coroutine.running()
@@ -3825,7 +3876,7 @@ local function readEquipment(inventory, equipmentCache)
         .. "\nField enchant rod aktif:\n" .. table.concat(equipment.rod.enchantFields or {}, "\n")
     end
 end
-state.tradeMessage = "Kontrol trade tersedia melalui website."
+state.tradeMessage = state.localOnly and "Pilih target dan item di panel lokal." or "Kontrol trade tersedia melalui website."
 state.TradeChoices = function(completed)
     local read = completed or state.completedRead
     local inventory = read and read.isolated and read.inventory or state.currentInventory
@@ -3942,6 +3993,279 @@ local function tradeAdapter()
     return adapter
 end
 state.ResolveTradeAdapter = tradeAdapter
+-- The game's PopUp is called after TradeOfferController sets its pending player.
+-- AcceptTrade clears that pending player/queue and invokes AcceptTradeOffer itself.
+-- Bypassing that method leaves the native prompt Promise and focus unresolved.
+local function installTradeClient(onOffer)
+    local function controller(path)
+        local module = instancePath(path)
+        assert(module and module:IsA("ModuleScript"), "Controller trade klien belum tersedia")
+        local loaders = Core.requireLoaders(require, env.getrenv or getrenv)
+        local lastError
+        -- Prefer the game's require cache so native event callbacks use this table.
+        for index = #loaders, 1, -1 do
+            local ok, value = boundedRequire(module, loaders[index].call, 5)
+            if ok and type(value) == "table" then return value end
+            lastError = value
+        end
+        error("Controller trade tidak terbaca: " .. tostring(lastError), 0)
+    end
+    local offers = controller({"Controllers", "Trading", "TradeOfferController"})
+    local trading = controller({"Controllers", "Trading", "TradeController"})
+    local replion = controller({"Packages", "Replion"})
+    assert(type(offers.PopUp) == "function" and type(offers.AcceptTrade) == "function"
+        and type(trading.TradeStarted) == "function" and replion.Client
+        and type(replion.Client.GetReplion) == "function", "API controller berbeda dari source inspeksi")
+    local originalPopUp, originalStarted = offers.PopUp, trading.TradeStarted
+    local active, generation = true, 0
+    local popUp, started
+    popUp = function(self, sender, ...)
+        if active and state.alive and state.autoReceiveEnabled then
+            if onOffer(sender, function() return offers:AcceptTrade() end) then return end
+        end
+        return originalPopUp(self, sender, ...)
+    end
+    started = function(self, channel, ...)
+        if not active or not state.alive or not state.autoReceiveEnabled then
+            return originalStarted(self, channel, ...)
+        end
+        generation = generation + 1
+        local current, deadline = generation, os.clock() + 5
+        local function ready()
+            local session = replion.Client:GetReplion(channel)
+            return session and not session.Destroyed and type(session.Data) == "table"
+                and type(session.Data.PlayerList) == "table" and type(session.Data.Players) == "table"
+        end
+        while active and state.alive and current == generation and not ready() and os.clock() < deadline do
+            task.wait(0.05)
+        end
+        if current ~= generation then return end -- Session ended while replication was pending.
+        if not ready() then
+            state.tradeClientMessage = "Data sesi belum tersedia untuk handler TradeStarted: " .. tostring(channel)
+            return
+        end
+        state.tradeClientMessage = "TradeController:TradeStarted dijalankan setelah data sesi tersedia"
+        return originalStarted(self, channel, ...)
+    end
+    offers.PopUp, trading.TradeStarted = popUp, started
+    state.InvalidateTradeClientSession = function() generation = generation + 1 end
+    state.RestoreTradeClient = function()
+        active = false
+        generation = generation + 1
+        if offers.PopUp == popUp then offers.PopUp = originalPopUp end
+        if trading.TradeStarted == started then trading.TradeStarted = originalStarted end
+        state.RestoreTradeClient = nil
+        state.InvalidateTradeClientSession = nil
+    end
+    state.tradeClientMessage = "Auto Accept melalui TradeOfferController:AcceptTrade (remote bawaan)"
+end
+state.SetAutoReceive = function(enabled)
+    state.autoReceiveEnabled = enabled == true
+    if not state.autoReceiveEnabled then
+        if state.RestoreTradeClient then state.RestoreTradeClient() end
+        return
+    end
+    if state.receiveConnections then
+        if not state.RestoreTradeClient then
+            local ok, reason = pcall(installTradeClient, state.OnNativeTradeOffer)
+            if not ok then state.autoReceiveEnabled = false; error(reason, 0) end
+        end
+        return
+    end
+    local adapter = tradeAdapter()
+    local offerReceived, acceptOffer = adapter.remotes.TradeOfferReceived, adapter.remotes.AcceptTradeOffer
+    if typeof(offerReceived) ~= "Instance" or not offerReceived:IsA("RemoteEvent")
+        or typeof(acceptOffer) ~= "Instance" or not acceptOffer:IsA("RemoteFunction") then
+        error("TradeOfferReceived atau AcceptTradeOffer belum tersedia pada adapter", 0)
+    end
+    local connections = {}
+    state.receiveConnections = connections
+    local onOffer
+    local function decision(sender, message)
+        state.lastInviteDecision = {sender = sender.Name, message = message}
+    end
+    local function busyReason()
+        if env.RENN_AUTO_POTION_PENDING then return "Menunggu pemakaian potion terkonfirmasi" end
+        if state.autoTrade then return "Sedang mengirim trade" end
+        if state.autoReceive then return "Sesi penerimaan masih aktif pada tahap " .. tostring(state.autoReceive.phase) end
+        if state.pendingTradeAccept then return "Undangan sebelumnya masih diproses" end
+        if (state.tradeOutstanding or 0) > 0 then return "Respons permintaan trade sebelumnya belum selesai" end
+        if player:GetAttribute("IsTrading") == true then return "IsTrading masih true" end
+    end
+    onOffer = function(sender, nativeAccept)
+        if typeof(sender) ~= "Instance" or not sender:IsA("Player") or sender == player
+            or Players:GetPlayerByUserId(sender.UserId) ~= sender then return end
+        if not state.alive or not state.autoReceiveEnabled then decision(sender, "Auto Accept nonaktif"); return end
+        if workspace:GetAttribute("TradingDisabled") == true then decision(sender, "Trading dinonaktifkan game"); return end
+        local previous = state.autoReceive
+        if previous and (previous.endedAt or previous.completed) and player:GetAttribute("IsTrading") ~= true then
+            state.autoReceive = nil
+        end
+        local busy = busyReason()
+        if busy then
+            -- Native AcceptTrade uses a mutable pending player. Never queue that
+            -- callback and accidentally accept a later sender's invitation.
+            decision(sender, busy)
+            return false
+        end
+        if type(nativeAccept) ~= "function" then return false end
+        decision(sender, "Memulai penerimaan undangan")
+        local pending = {target = sender, done = false, startedAt = os.clock()}
+        state.pendingTradeAccept = pending
+        state.receiveMessage = "Menerima undangan dari " .. sender.Name
+        state.tradeOutstanding = (state.tradeOutstanding or 0) + 1
+        spawnTask(function()
+            local ok, result, reason = pcall(nativeAccept)
+            pending.done = true
+            state.tradeOutstanding = math.max(0, (state.tradeOutstanding or 1) - 1)
+            state.lastAcceptReport = {sender = sender.Name, userId = sender.UserId, player = sender,
+                offerStartedAt = pending.startedAt, remote = acceptOffer,
+                accepted = ok and pending.sessionStarted == true,
+                nativeController = true, awaitingSession = ok and not pending.sessionStarted,
+                response = result, reason = reason, callSucceeded = ok}
+            pending.report = state.lastAcceptReport
+            if not ok then
+                state.receiveMessage = "AcceptTrade bawaan gagal: " .. tostring(result)
+                if state.pendingTradeAccept == pending then state.pendingTradeAccept = nil end
+            elseif not pending.sessionStarted then
+                state.receiveMessage = "AcceptTrade bawaan selesai dipanggil; menunggu TradeStarted dari server"
+                if pending.timedOut and state.pendingTradeAccept == pending then state.pendingTradeAccept = nil end
+            end
+        end)
+        spawnTask(function()
+            local deadline = os.clock() + 10
+            while state.alive and state.pendingTradeAccept == pending and os.clock() < deadline do task.wait(0.1) end
+            if state.alive and state.pendingTradeAccept == pending then
+                pending.timedOut = true
+                state.receiveMessage = pending.done and "AcceptTrade bawaan selesai; TradeStarted belum diterima"
+                    or "AcceptTradeOffer belum merespons; menunggu permintaan selesai"
+                if pending.done then
+                    state.pendingTradeAccept = nil
+                    local report = {}
+                    for key, value in pairs(pending.report or {}) do report[key] = value end
+                    report.awaitingSession = false
+                    report.reason = "TradeStarted belum diterima dalam 10 detik"
+                    state.lastAcceptReport = report
+                end
+            end
+        end)
+        return true
+    end
+    state.OnNativeTradeOffer = onOffer
+    local installed, installError = pcall(installTradeClient, onOffer)
+    if not installed then
+        state.receiveConnections = nil
+        state.autoReceiveEnabled = false
+        error(installError, 0)
+    end
+    connect(adapter.remotes.TradeCompleted.OnClientEvent, function()
+        if state.InvalidateTradeClientSession then state.InvalidateTradeClientSession() end
+        local ctx = state.autoReceive
+        if not ctx or not ctx.confirmRequested or not ctx.targetId then return end
+        local replion = tradeReplion(ctx.channel)
+        local summary = replion and Core.tradeSessionSummary(replion.Data, player.UserId, ctx.targetId, ctx.channel)
+            or ctx.lastSummary
+        if summary and summary.localConfirmed == true and summary.targetConfirmed == true then ctx.completed = true end
+    end, connections)
+    connect(adapter.remotes.TradeEnded.OnClientEvent, function(reason)
+        if state.InvalidateTradeClientSession then state.InvalidateTradeClientSession() end
+        local ctx = state.autoReceive
+        if ctx then ctx.endedAt = os.clock(); ctx.endReason = tostring(reason) end
+    end, connections)
+    connect(adapter.remotes.TradeStarted.OnClientEvent, function(channel)
+        if not state.autoReceiveEnabled or state.autoTrade or state.autoReceive then return end
+        if type(channel) ~= "string" or channel == "" then return end
+        local pending = state.pendingTradeAccept
+        if pending then
+            pending.sessionStarted = true
+            state.pendingTradeAccept = nil
+            if pending.report then
+                local report = {}
+                for key, value in pairs(pending.report) do report[key] = value end
+                report.accepted, report.awaitingSession = true, false
+                state.lastAcceptReport = report
+            end
+        end
+        local ctx = {channel = channel, phase = "session", deadline = os.clock() + 180,
+            sawTrading = player:GetAttribute("IsTrading") == true,
+            targetId = pending and pending.target.UserId}
+        state.autoReceive = ctx
+        spawnTask(function()
+            local function check()
+                if not state.alive or not state.autoReceiveEnabled or state.autoReceive ~= ctx then error("Penerimaan dihentikan", 0) end
+                if state.autoTrade then error("Collector sedang mengirim trade lain", 0) end
+                if workspace:GetAttribute("TradingDisabled") == true then error("Trading dinonaktifkan game", 0) end
+                if os.clock() >= ctx.deadline then error("Batas waktu penerimaan trade", 0) end
+                if player:GetAttribute("IsTrading") == true then
+                    ctx.sawTrading = true; ctx.notTradingAt = nil
+                elseif ctx.sawTrading and not ctx.completed then
+                    ctx.notTradingAt = ctx.notTradingAt or os.clock()
+                    if os.clock() - ctx.notTradingAt >= 2 then error("Sesi game sudah berakhir; penerimaan dilepas", 0) end
+                end
+            end
+            local function summary()
+                local replion = tradeReplion(channel)
+                local data = replion and replion.Data
+                if type(data) ~= "table" or type(data.PlayerList) ~= "table" then return nil end
+                local targetId
+                for _, participant in pairs(data.PlayerList) do
+                    local id = tonumber(participant.UserId)
+                    if id and id ~= player.UserId then targetId = id end
+                end
+                if not targetId then return nil end
+                if ctx.targetId and ctx.targetId ~= targetId then error("Peserta sesi penerimaan berubah", 0) end
+                local value, reason = Core.tradeSessionSummary(data, player.UserId, targetId, channel)
+                if not value then error(reason, 0) end
+                ctx.targetId = targetId; ctx.lastSummary = value
+                return value
+            end
+            local function rpc(name, ...)
+                check()
+                assert((state.tradeOutstanding or 0) == 0, "Permintaan trade sebelumnya belum selesai")
+                local args, done, result = table.pack(...), false, nil
+                state.tradeOutstanding = (state.tradeOutstanding or 0) + 1
+                spawnTask(function()
+                    result = table.pack(pcall(function() return adapter.remotes[name]:InvokeServer(table.unpack(args, 1, args.n)) end))
+                    state.tradeOutstanding = math.max(0, (state.tradeOutstanding or 1) - 1)
+                    done = true
+                end)
+                local deadline = os.clock() + 10
+                while not done do
+                    check()
+                    if os.clock() >= deadline then error(name .. " melewati batas waktu", 0) end
+                    task.wait(0.1)
+                end
+                if not result[1] then error(name .. " gagal: " .. tostring(result[2]), 0) end
+                return result[2] ~= false
+            end
+            local ok, reason = pcall(function()
+                while not ctx.completed do
+                    check()
+                    if ctx.endedAt and os.clock() - ctx.endedAt > 2 then error("Trade berakhir tanpa konfirmasi server: " .. ctx.endReason, 0) end
+                    local value = summary()
+                    if value then
+                        if (state.tradeOutstanding or 0) == 0 then
+                            local action, reason = Core.tradeConfirmationAction(value, ctx, os.clock(),
+                                workspace:GetServerTimeNow(), adapter.data.ConfirmCountdownTime, true)
+                            if not action then error(reason, 0) end
+                            if action == "ready" then rpc("SetReady", true)
+                            elseif action == "confirm" then rpc("ConfirmTrade") end
+                        end
+                    end
+                    task.wait(0.2)
+                end
+            end)
+            ctx.phase = ok and "completed" or "failed"
+            state.lastReceiveOutcome = ctx
+            if state.autoReceive == ctx then
+                state.receiveMessage = ok and "Server mengonfirmasi penerimaan trade selesai" or ("Penerimaan berhenti: " .. tostring(reason))
+                state.autoReceive = nil
+            end
+            if state.Refresh then state.Refresh() end
+        end)
+    end, connections)
+    for _, connection in ipairs(connections) do table.insert(state.connections, connection) end
+end
 local function ownedTradeRecords(inventory, slots, checkpoint)
     local wanted,found,visited={},{},0
     for _,slot in ipairs(slots) do wanted[slot.sourceUUID]=true end
@@ -3976,18 +4300,26 @@ local function autoCheck(ctx)
     if not state.alive or state.autoTrade ~= ctx or ctx.stopped then error(ctx.reason or "Auto trade dihentikan", 0) end
     if ctx.failure then error(ctx.failure, 0) end
     if Players:GetPlayerByUserId(ctx.target.UserId) ~= ctx.target then error("Target meninggalkan server", 0) end
-    if workspace:GetAttribute("TradingDisabled") ~= false then error("Trading game sedang dinonaktifkan/belum tersedia", 0) end
+    local tradingDisabled = workspace:GetAttribute("TradingDisabled")
+    if tradingDisabled == true then error("Trading game dinonaktifkan (TradingDisabled=true)", 0) end
+    -- Manual trades on place version 6291 complete with this optional attribute absent.
+    -- The adapter, server responses, session participants and item deltas still validate each trade.
+    if tradingDisabled ~= nil and tradingDisabled ~= false then
+        error("Status trading tidak valid (TradingDisabled bertipe " .. typeof(tradingDisabled) .. ")", 0)
+    end
 end
 local function autoWait(ctx, seconds, message, predicate)
-    ctx.deadline = os.clock() + seconds; ctx.message = message
+    local deadline = os.clock() + seconds
+    ctx.deadline = deadline; ctx.message = message
     state.tradeMessage = "Trade " .. ctx.batchIndex .. "/" .. #ctx.batches .. ": " .. message
     status(state.tradeMessage)
     repeat
         autoCheck(ctx)
         local result = predicate()
+        ctx.deadline = deadline
         if result then return result end
         task.wait(0.1)
-    until os.clock() >= ctx.deadline
+    until os.clock() >= deadline
     error(message .. ": batas waktu; pengiriman tidak diulang otomatis", 0)
 end
 local function autoRpc(ctx, name, ...)
@@ -4007,7 +4339,12 @@ local function autoRpc(ctx, name, ...)
     autoCheck(ctx)
     -- The controller ignores Ready/Confirm return values; their replicated flags must prove the effect.
     local ignoredReturn = (name == "SetReady" or name == "ConfirmTrade") and result[2] == nil and result[3] == nil
-    if not result[1] or (result[2] ~= true and not ignoredReturn) then error(name .. " ditolak: " .. tostring(result[1] and result[3] or result[2]), 0) end
+    if not result[1] then error(name .. " gagal: " .. tostring(result[2]), 0) end
+    if result[2] ~= true and not ignoredReturn then
+        if name == "SetReady" or name == "ConfirmTrade" then return false end
+        error(name .. " ditolak: " .. tostring(result[3] or result[2]), 0)
+    end
+    return true
 end
 local function autoOffer(ctx, slots, quantities)
     local summary = autoSummary(ctx)
@@ -4069,6 +4406,8 @@ state.StopAutoTrade = function(reason)
     return true
 end
 state.StartAutoTrade = function(targetId, requests)
+    if env.RENN_AUTO_POTION_PENDING then return false, "Tunggu pemakaian potion selesai sebelum memulai trade" end
+    if state.autoReceive or state.pendingTradeAccept then return false, "Akun sedang menerima trade" end
     if state.autoTrade then return state.StopAutoTrade("Dihentikan pengguna") end
     if state.tradeJournal and state.tradeJournal.recording then return false, "Hentikan rekaman sebelum Mulai auto trade" end
     if (state.tradeOutstanding or 0) > 0 or os.clock() < (state.tradeRetryAfter or 0) then
@@ -4076,6 +4415,7 @@ state.StartAutoTrade = function(targetId, requests)
     end
     local ok, plan = state.PrepareTrade(targetId, requests)
     if not ok then return false, plan end
+    if env.RENN_AUTO_POTION_PENDING then return false, "Stok berubah saat menyiapkan trade. Coba mulai kembali." end
     local target = Players:GetPlayerByUserId(plan.targetUserId)
     local journal = Core.tradeJournal(player.UserId, target.UserId, plan)
     journal.mode = "autoTrade"; journal.startedAt = os.time(); journal.targetName = target.Name
@@ -4177,23 +4517,7 @@ state.StartAutoTrade = function(targetId, requests)
                         return true
                     end)
                 end
-                autoWait(ctx, 65, "Menunggu kunci perubahan offer", function()
-                    local summary = autoOffer(ctx, slots, true)
-                    if type(summary.lastModifiedTime) ~= "number" then error("Waktu perubahan offer belum tersedia", 0) end
-                    return workspace:GetServerTimeNow() >= summary.lastModifiedTime + ctx.adapter.data.ConfirmCountdownTime
-                end)
-                result.status = "ready"; autoRpc(ctx, "SetReady", true)
-                autoWait(ctx, 120, "Menunggu target Ready", function()
-                    local summary = autoOffer(ctx, slots, true)
-                    return summary.localReady == true and summary.targetReady == true and summary.playersReady == true
-                end)
-                local summary = autoOffer(ctx, slots, true)
-                if type(summary.lastModifiedTime) ~= "number"
-                    or workspace:GetServerTimeNow() < summary.lastModifiedTime + ctx.adapter.data.ConfirmCountdownTime then error("Offer berubah sebelum konfirmasi", 0) end
-                ctx.phase = "confirmation"; ctx.confirmRequested = true; result.status = "confirmation"
-                ctx.unconfirmedSlots = slots
-                autoRpc(ctx, "ConfirmTrade")
-                autoWait(ctx, 120, "Menunggu target Confirm dan hasil server", function()
+                autoWait(ctx, 305, "Menunggu Ready, Confirm, dan hasil server", function()
                     if ctx.completed then return true end
                     local active = autoSummary(ctx)
                     if not active then
@@ -4204,7 +4528,17 @@ state.StartAutoTrade = function(targetId, requests)
                     end
                     local matches, reason = Core.tradeOfferMatches(active, slots, true)
                     if not matches then error(reason, 0) end
-                    if active.localReady ~= true or active.targetReady ~= true or active.playersReady ~= true then error("Ready berubah setelah konfirmasi", 0) end
+                    ctx.sessionMissingAt = nil
+                    local action, actionError = Core.tradeConfirmationAction(active, ctx, os.clock(),
+                        workspace:GetServerTimeNow(), ctx.adapter.data.ConfirmCountdownTime, false)
+                    if not action then error(actionError, 0) end
+                    if action == "ready" then
+                        result.status = "ready"
+                        autoRpc(ctx, "SetReady", true)
+                    elseif action == "confirm" then
+                        result.status = "confirmation"; ctx.unconfirmedSlots = slots
+                        autoRpc(ctx, "ConfirmTrade")
+                    end
                 end)
                 result.serverCompleted = true
                 local after = autoWait(ctx, 8, "Memeriksa selisih inventory 1 unit per slot", function()
@@ -4235,7 +4569,10 @@ end
 local function rowSignature(rows)
     local parts = {}
     for _, row in ipairs(rows) do
-        table.insert(parts, row.key .. ":" .. tostring(row.qty) .. ":" .. row.icon .. ":" .. tostring(row.resolved) .. ":" .. tostring(row.minWeight) .. ":" .. tostring(row.maxWeight) .. ":" .. tostring(row.favoriteQty) .. ":" .. tostring(row.lockedQty) .. ":" .. table.concat(row.instances, ","))
+        local weights = {}
+        for weight, quantity in pairs(row.weightCounts or {}) do weights[#weights + 1] = weight .. "=" .. quantity end
+        table.sort(weights)
+        table.insert(parts, row.key .. ":" .. tostring(row.qty) .. ":" .. row.icon .. ":" .. tostring(row.resolved) .. ":" .. tostring(row.minWeight) .. ":" .. tostring(row.maxWeight) .. ":" .. tostring(row.favoriteQty) .. ":" .. tostring(row.lockedQty) .. ":" .. table.concat(row.instances, ",") .. ":" .. table.concat(weights, ","))
     end
     return table.concat(parts, "\n")
 end
@@ -4921,6 +5258,43 @@ state.ExportJson = function()
         source = state.source, capturedAt = state.capturedAt, inventory = state.snapshot })
 end
 state.Refresh = function() refresh(true) end
+state.RefreshTradeItems = function()
+    spawnTask(function()
+        if not state.client then discoverClient() end
+        if state.alive then refresh(true) end
+    end)
+end
+state.GetLocalTradeItems = function()
+    local completed = state.completedRead
+    local snapshot = completed and completed.snapshot
+    local rows = snapshot and snapshot.rows or {}
+    local choices = completed and state.TradeChoices(completed) or {}
+    local withoutUUID = 0
+    for _, row in ipairs(rows) do
+        if #(row.instances or {}) == 0 then withoutUUID = withoutUUID + 1 end
+    end
+    local info = {
+        revision = state.revision, ready = snapshot ~= nil, partial = not snapshot or snapshot.partial ~= false,
+        groups = #rows, choices = #choices, withoutUUID = withoutUUID, excluded = math.max(0, #rows - #choices - withoutUUID),
+        source = state.source, status = state.status, busy = state.busy, phase = state.snapshotPhase,
+        catalogPhase = state.catalogPhase, catalogReady = state.catalogReady, catalogLabelsReady = state.catalogLabelsReady,
+        clients = #state.clients, moduleError = state.moduleError, lastError = state.lastError,
+        catalogError = state.catalogError or state.catalogLastFailure,
+        discovery = table.concat(state.discoveryNotes or {}, "\n"), gui = state.guiDiagnostics,
+    }
+    if not snapshot then
+        info.message = "Snapshot inventory belum selesai dibaca."
+    elseif #rows == 0 then
+        info.message = "Sumber terbaca belum menghasilkan item. Buka tas bawaan lalu muat ulang."
+    elseif #choices == 0 then
+        info.message = "Item terbaca, tetapi belum ada pilihan trade dengan UUID dan aturan yang sesuai."
+    elseif info.partial then
+        info.message = "Pilihan berasal dari data parsial. Pengiriman membutuhkan snapshot penuh melalui Replion."
+    else
+        info.message = "Pilihan item tersedia. Stok dan aturan diperiksa ulang saat pengiriman."
+    end
+    return choices, info
+end
 -- Website policy; player lookup runs only while Auto Trade is enabled.
 do
     local policy = {enabled = false, status = "Auto Trade nonaktif", completed = {}, cursor = 1}
@@ -5080,8 +5454,353 @@ do
     end)
 end
 
--- Included by tools/build-rennstats.mjs; not a second collector entrypoint.
+-- BEGIN AUTO POTION
 do
+local create = (function()
+-- Auto Potion engine shared by the web collector and the local panel.
+return function(getCollector, onChange, onConfirmed)
+    local env = type(getgenv) == "function" and getgenv() or _G
+    local storage = game:GetService("ReplicatedStorage")
+    local player = game:GetService("Players").LocalPlayer
+    local previous = env.RENN_AUTO_POTION
+    if type(previous) == "table" and type(previous.Close) == "function" then previous:Close() end
+    local engine = {alive = true, enabled = false, all = true, mode = "drain", selected = {}, names = {}, icons = {},
+        message = "Pilih potion dan mode pemakaian, lalu mulai.", succeeded = 0, cursor = 0, nextAt = 0}
+    env.RENN_AUTO_POTION = engine
+    local function notify()
+        if engine.alive and type(onChange) == "function" then pcall(onChange) end
+    end
+    local function integer(value)
+        return type(value) == "number" and value == value and value >= 0 and value < math.huge and value % 1 == 0
+    end
+    function engine:Read()
+        local collector = getCollector()
+        if type(collector) ~= "table" or not collector.alive then
+            return nil, "Menunggu data akun."
+        end
+        local replion = collector.replion
+        if not replion or replion.Destroyed or collector.partial == true then return nil, "Menunggu inventory akun selesai dimuat." end
+        local data = replion.Data
+        if type(data) ~= "table" or type(data.Inventory) ~= "table" or type(data.Inventory.Potions) ~= "table"
+            or type(data.EquippedPotions) ~= "table" then return nil, "Stok atau status potion belum tersedia." end
+        local owner = tonumber(data.UserId or data.OwnerUserId or data.PlayerUserId)
+        if owner and owner ~= player.UserId or replion.ReplicateTo == "All" and owner ~= player.UserId then
+            return nil, "Data potion bukan akun lokal."
+        end
+        local rows, byId, byUUID, count = {}, {}, {}, 0
+        local function rowFor(id)
+            local key = tostring(id)
+            if not byId[key] then
+                local row = {id = id, key = key, stock = 0, remaining = 0, activeQuantity = 0, records = {}}
+                byId[key] = row; table.insert(rows, row)
+            end
+            return byId[key]
+        end
+        for _, record in pairs(data.Inventory.Potions) do
+            count = count + 1
+            if count > 5000 then return nil, "Inventory potion melebihi batas pembacaan." end
+            if type(record) ~= "table" or not integer(record.Id) or not integer(record.Quantity)
+                or type(record.UUID) ~= "string" or record.UUID == "" or byUUID[record.UUID] then
+                return nil, "Data stok potion tidak konsisten. Muat ulang data."
+            end
+            local row = rowFor(record.Id)
+            local owned = {id = record.Id, uuid = record.UUID, quantity = record.Quantity}
+            byUUID[record.UUID] = owned
+            row.stock = row.stock + record.Quantity
+            table.insert(row.records, owned)
+        end
+        for _, active in pairs(data.EquippedPotions) do
+            count = count + 1
+            if count > 6000 or type(active) ~= "table" or not integer(active.Id)
+                or type(active.Expires) ~= "number" or active.Expires ~= active.Expires
+                or active.Expires == math.huge or active.Expires == -math.huge then
+                return nil, "Durasi buff potion belum tersedia."
+            end
+            local row = rowFor(active.Id)
+            row.remaining = math.max(row.remaining, active.Expires)
+            row.activeQuantity = row.activeQuantity + (tonumber(active.Quantity) or 1)
+        end
+        for _, row in ipairs(rows) do
+            table.sort(row.records, function(a, b) return a.uuid < b.uuid end)
+            local utility = collector.definitionUtility or collector.tradeAdapter and collector.tradeAdapter.utility
+            if not self.names[row.key] and utility and type(utility.GetItemDataFromItemType) == "function" then
+                local ok, definition = pcall(utility.GetItemDataFromItemType, "Potions", row.id)
+                local data = ok and type(definition) == "table" and definition.Data
+                if type(data) == "table" and type(data.Name) == "string" and data.Name ~= "" then
+                    self.names[row.key] = data.Name
+                    self.icons[row.key] = data.Icon or data.Image or data.ImageId or definition.Icon
+                end
+            end
+            row.name = self.names[row.key] or "Potion"
+            row.icon = self.icons[row.key]
+            row.selected = self.all or self.selected[row.key] == true
+        end
+        table.sort(rows, function(a, b) return a.id < b.id end)
+        return {rows = rows, byId = byId, byUUID = byUUID, collector = collector, replion = replion}
+    end
+    local function bounded(callback, seconds)
+        local done, ok, value = false, false, nil
+        local thread = task.spawn(function() ok, value = pcall(callback); done = true end)
+        local deadline = os.clock() + seconds
+        while not done and engine.alive and os.clock() < deadline do task.wait(0.05) end
+        if not done then pcall(task.cancel, thread); return nil end
+        return ok and value or nil
+    end
+    function engine:ResolveRemote()
+        if self.remote and self.remote.Parent then return self.remote end
+        assert(game.PlaceId == 121864768012064 and game.PlaceVersion == 6291,
+            "Versi game ini belum didukung Auto Potion. Gunakan script yang sesuai dengan versi game.")
+        local hash = "b186015f02e3c97d09969ad845e21c5eb1396c22fb30822ffe3aa3027a0806ec"
+        local descendants = storage:GetDescendants()
+        for _, remote in ipairs(descendants) do
+            if remote:IsA("RemoteFunction") and remote:GetFullName():sub(-#("RF/" .. hash)) == "RF/" .. hash then
+                self.remote = remote
+                return remote
+            end
+        end
+        -- Net remote hashes may change between sessions. Only resolve action names
+        -- actually present in Potion controller source, without executing controllers.
+        local names, checked = {}, 0
+        for _, module in ipairs(descendants) do
+            if module:IsA("ModuleScript") and module.Name:lower():find("potion", 1, true)
+                and module:GetFullName():find("Controllers.", 1, true) then
+                checked = checked + 1
+                if checked > 12 then break end
+                local ok, source = pcall(function() return module.Source end)
+                local decompiler = env.decompile or decompile
+                if (not ok or type(source) ~= "string" or not source:match("%S")) and type(decompiler) == "function" then
+                    source = bounded(function() return decompiler(module) end, 3)
+                end
+                if type(source) == "string" then
+                    for name in source:gmatch("RemoteFunction%s*%(%s*[\"']([^\"']+)[\"']") do
+                        local action = name:lower():gsub("[^%a]", "")
+                        if action == "usepotion" or action == "consumepotion" or action == "drinkpotion"
+                            or action == "equippotion" then names[name] = true end
+                    end
+                end
+            end
+        end
+        local name, total
+        total = 0
+        for candidate in pairs(names) do name = candidate; total = total + 1 end
+        assert(total == 1, "Fungsi pemakaian potion belum tersedia pada sesi ini. Coba muat ulang data.")
+        local packages = storage:FindFirstChild("Packages")
+        local module = packages and packages:FindFirstChild("Net")
+        assert(module, "Packages.Net belum tersedia.")
+        local loader = require
+        local getRuntime = env.getrenv or getrenv
+        if type(getRuntime) == "function" then
+            local ok, runtime = pcall(getRuntime)
+            if ok and type(runtime) == "table" and type(runtime.require) == "function" then loader = runtime.require end
+        end
+        local net = bounded(function() return loader(module) end, 4)
+        assert(type(net) == "table" and type(net.RemoteFunction) == "function", "Packages.Net belum terbaca.")
+        local remote = bounded(function() return net:RemoteFunction(name) end, 4)
+        assert(typeof(remote) == "Instance" and remote:IsA("RemoteFunction"), "Remote dari source potion tidak ditemukan.")
+        self.remote = remote
+        return remote
+    end
+    local function tradeBusy(collector)
+        return collector.autoTrade or collector.autoReceive or collector.pendingTradeAccept
+            or (collector.tradeOutstanding or 0) > 0 or player:GetAttribute("IsTrading") == true
+    end
+    function engine:Stop(reason)
+        self.startGeneration = (self.startGeneration or 0) + 1
+        self.enabled = false
+        local pending = env.RENN_AUTO_POTION_PENDING
+        if pending and pending.owner == self and not pending.dispatched then env.RENN_AUTO_POTION_PENDING = nil end
+        self.message = reason or "Auto Potion dihentikan."
+        notify()
+    end
+    function engine:Start()
+        assert(self.alive, "Auto Potion sudah ditutup.")
+        assert(not self.enabled, "Auto Potion sudah aktif.")
+        self.startGeneration = (self.startGeneration or 0) + 1
+        local generation = self.startGeneration
+        assert(not env.RENN_AUTO_POTION_PENDING, "Pemakaian potion sebelumnya masih menunggu respons/bukti server.")
+        local snapshot, reason = self:Read()
+        assert(snapshot, reason)
+        local count = 0
+        for _, row in ipairs(snapshot.rows) do if row.selected and row.stock > 0 then count = count + 1 end end
+        assert(count > 0, "Pilih potion dengan stok yang masih tersedia.")
+        -- Resolve before enabling. No potion is consumed by this lookup.
+        self:ResolveRemote()
+        assert(self.alive and self.startGeneration == generation, "Persiapan Auto Potion dibatalkan.")
+        self.enabled, self.succeeded, self.cursor = true, 0, 0
+        self.message = self.mode == "drain" and "Mengaktifkan potion dan menghabiskan stok pilihan."
+            or "Menjaga buff potion pilihan; pakai satu saat durasi habis."
+        notify()
+        return true
+    end
+    function engine:SetAll(value)
+        assert(not self.enabled, "Hentikan Auto Potion sebelum mengganti pilihan.")
+        self.all = value == true
+        notify()
+    end
+    function engine:SetMode(mode)
+        assert(not self.enabled, "Hentikan Auto Potion sebelum mengganti mode.")
+        assert(mode == "drain" or mode == "maintain", "Mode potion tidak dikenal.")
+        self.mode = mode
+        notify()
+    end
+    function engine:Configure(args)
+        assert(not self.enabled, "Hentikan Auto Potion sebelum mengganti pilihan.")
+        assert(type(args.all) == "boolean" and (args.mode == "drain" or args.mode == "maintain"), "Pilihan Auto Potion tidak valid.")
+        local selected = {}
+        if not args.all then
+            local ids = args.potionIds
+            assert(type(ids) == "table" and #ids > 0 and #ids <= 200, "Pilih satu atau beberapa potion.")
+            for _, id in ipairs(ids) do
+                assert(integer(id), "ID potion tidak valid.")
+                selected[tostring(id)] = true
+            end
+        end
+        self.all, self.mode, self.selected = args.all, args.mode, selected
+    end
+    function engine:Select(id)
+        assert(not self.enabled, "Hentikan Auto Potion sebelum mengganti pilihan.")
+        local key = tostring(id)
+        if self.all then
+            local snapshot = self:Read()
+            if snapshot then for _, row in ipairs(snapshot.rows) do self.selected[row.key] = true end end
+        end
+        self.all = false
+        self.selected[key] = not self.selected[key]
+        notify()
+    end
+    function engine:Step()
+        local pending = env.RENN_AUTO_POTION_PENDING
+        if pending then
+            local snapshot = self:Read()
+            if pending.done and snapshot then
+                local owned = snapshot.byUUID[pending.uuid]
+                local row = snapshot.byId[pending.key]
+                local remaining = row and row.remaining or 0
+                local stockReduced = (owned and owned.quantity or 0) < pending.quantity
+                local durationAdded = remaining > math.max(0, pending.remaining - (os.clock() - pending.startedAt)) + 1
+                    or row and row.activeQuantity > pending.activeQuantity
+                if stockReduced and durationAdded then
+                    env.RENN_AUTO_POTION_PENDING = nil
+                    if not pending.ok or pending.response ~= true then
+                        self:Stop("Stok/buff berubah, tetapi pemakaian belum terkonfirmasi. Periksa stok sebelum melanjutkan.")
+                        return
+                    end
+                    self.nextAt = os.clock() + 1
+                    self.succeeded = self.succeeded + 1
+                    self.message = "Berhasil memakai " .. (self.names[pending.key] or ("Potion " .. pending.id))
+                        .. ". Sisa stok " .. tostring(row and row.stock or 0) .. "."
+                    if type(onConfirmed) == "function" then onConfirmed() end
+                    notify()
+                    return
+                end
+                if pending.ok and pending.response ~= true then
+                    env.RENN_AUTO_POTION_PENDING = nil
+                    self:Stop("Server menolak use potion ID " .. pending.id .. ": " .. tostring(pending.reason or pending.response))
+                    return
+                end
+            end
+            if os.clock() - pending.startedAt >= 12 and not pending.warned then
+                pending.warned = true
+                self:Stop(pending.done and "Perubahan stok/buff belum terkonfirmasi. Pemakaian berikutnya ditahan."
+                    or "Respons pemakaian belum selesai. Pemakaian berikutnya ditahan.")
+            end
+            self.message = "Menunggu " .. (pending.done and "bukti stok/buff" or "respons server") .. " untuk potion ID " .. pending.id
+            return
+        end
+        if not self.enabled or os.clock() < self.nextAt then return end
+        local snapshot, reason = self:Read()
+        if not snapshot then self.message = reason; return end
+        if tradeBusy(snapshot.collector) then self.message = "Menunggu trade selesai sebelum memakai potion."; return end
+        local eligible, stocked = {}, 0
+        for _, row in ipairs(snapshot.rows) do
+            if row.selected and row.stock > 0 then
+                stocked = stocked + row.stock
+                if self.mode == "drain" or row.remaining <= 0 then table.insert(eligible, row) end
+            end
+        end
+        if stocked == 0 then self:Stop("Selesai: stok potion pilihan sudah habis."); return end
+        if #eligible == 0 then self.message = "Buff pilihan masih aktif. Menunggu durasi habis."; return end
+        local chosen = eligible[1]
+        for _, row in ipairs(eligible) do if row.id > self.cursor then chosen = row; break end end
+        local record
+        for _, owned in ipairs(chosen.records) do if owned.quantity > 0 then record = owned; break end end
+        if not record then return end
+        -- Recheck live ownership and remaining seconds immediately before dispatch.
+        local fresh = self:Read()
+        local live = fresh and fresh.byUUID[record.uuid]
+        local buff = fresh and fresh.byId[chosen.key]
+        if not fresh or tradeBusy(fresh.collector) or not live or live.quantity < 1 or not buff
+            or not buff.selected or self.mode == "maintain" and buff.remaining > 0 or not self.enabled then return end
+        local remote = self.remote
+        if not remote or not remote.Parent then self:Stop("Remote potion berubah. Mulai kembali untuk memetakan ulang."); return end
+        pending = {id = chosen.id, key = chosen.key, uuid = record.uuid, quantity = live.quantity,
+            remaining = buff.remaining, activeQuantity = buff.activeQuantity, startedAt = os.clock(), owner = self}
+        env.RENN_AUTO_POTION_PENDING = pending
+        self.cursor = chosen.id
+        self.message = "Memakai " .. chosen.name .. " / ID " .. chosen.id .. " / 1 unit"
+        notify()
+        task.spawn(function()
+            if not self.alive or not self.enabled or env.RENN_AUTO_POTION_PENDING ~= pending then
+                if env.RENN_AUTO_POTION_PENDING == pending then env.RENN_AUTO_POTION_PENDING = nil end
+                return
+            end
+            -- Trade may start while a display callback yields after selection.
+            if tradeBusy(fresh.collector) or not fresh.collector.alive then
+                env.RENN_AUTO_POTION_PENDING = nil
+                return
+            end
+            pending.dispatched = true
+            local ok, response, reason = pcall(function() return remote:InvokeServer(record.uuid, 1) end)
+            pending.ok, pending.response, pending.reason, pending.done = ok, response, reason, true
+            notify()
+        end)
+    end
+    function engine:Close()
+        self:Stop("Auto Potion berhenti karena collector ditutup.")
+        self.alive = false
+        onChange = nil
+        -- Never cancel/forget an outstanding server request across panel reloads.
+    end
+    task.spawn(function()
+        while engine.alive do
+            local ok, reason = pcall(function() engine:Step() end)
+            if not ok then engine:Stop("Auto Potion berhenti: " .. tostring(reason)) end
+            notify()
+            task.wait(0.5)
+        end
+    end)
+    return engine
+end
+end)()
+state.Potion = create(function() return state end, nil, function()
+    state.tradeStockRevision = (state.tradeStockRevision or 0) + 1
+    spawnTask(state.Refresh)
+end)
+end
+-- END AUTO POTION
+
+state.GetPotionControl = function()
+    local engine = state.Potion
+    local snapshot, reason = engine:Read()
+    local rows = {}
+    if snapshot then
+        for _, row in ipairs(snapshot.rows) do
+            local definition = Core.lookup(state.catalog, row.id, nil, "Potions", "Potions")
+            rows[#rows + 1] = {id = row.id, name = definition and definition.name or row.name,
+                icon = definition and definition.icon ~= "" and definition.icon or Core.icon(row.icon), stock = row.stock,
+                remaining = math.floor(row.remaining), selected = row.selected}
+        end
+    end
+    return {ready = snapshot ~= nil, enabled = engine.enabled, pending = env.RENN_AUTO_POTION_PENDING ~= nil,
+        all = engine.all, mode = engine.mode, used = engine.succeeded, message = reason or engine.message, rows = rows}
+end
+
+-- Included by tools/build-rennstats.mjs; not a second collector entrypoint.
+if state.localOnly then
+    env._rennkey = nil
+    env.RENNSTATS_CONFIG = nil
+    state.transport = {status = "Panel lokal aktif", sentBytes = 0, failures = 0}
+else
     local config = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG or {}
     local url = tostring(config.Url or "https://rennstats.rennhsg.my.id"):gsub("/+$", "")
     local key = tostring(env._rennkey or config.Key or "")
@@ -5104,8 +5823,8 @@ do
     if type(requestFn)=="function" then
         spawnTask(function()
             while state.alive do
-                local ok,response=pcall(requestFn,{Url="https://thumbnails.roblox.com/v1/users/avatar?userIds="..player.UserId
-                    .."&size=720x720&format=Png&isCircular=false",Method="GET",Timeout=8,Headers={Accept="application/json"}})
+                local ok,response=pcall(requestFn,{Url="https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds="..player.UserId
+                    .."&size=150x150&format=Png&isCircular=false",Method="GET",Timeout=8,Headers={Accept="application/json"}})
                 local avatar
                 if ok and type(response)=="table" and tonumber(response.StatusCode or response.Status or response.status_code)==200 then
                     local raw=response.Body or response.body
@@ -5260,6 +5979,18 @@ do
             if command.action == "refresh" then state.Refresh(); receipt.ok = true; receipt.message = "Pembacaan dijadwalkan"
             elseif command.action == "pause" then state.paused = args.paused == true; receipt.ok = true; receipt.message = state.paused and "Pembacaan dijeda" or "Pembacaan aktif"; if not state.paused then state.Refresh() end
             elseif command.action == "diagnostics" then receipt.ok = true; receipt.message = state.GetDiagnostics()
+            elseif command.action == "potion_start" then
+                state.Potion:Configure(args)
+                state.Potion:Start()
+                receipt.ok = true; receipt.message = state.Potion.message
+            elseif command.action == "potion_stop" then
+                state.Potion:Stop("Auto Potion dihentikan dari website.")
+                receipt.ok = true; receipt.message = state.Potion.message
+            elseif command.action == "trade_auto_accept" then
+                assert(type(args.enabled) == "boolean", "Status Auto Accept tidak valid.")
+                local applied, reason = pcall(state.SetAutoReceive, args.enabled)
+                if not applied then state.SetAutoReceive(false); error(reason, 0) end
+                receipt.ok = true; receipt.message = args.enabled and "Auto Accept aktif." or "Auto Accept nonaktif."
             elseif command.action == "trade_stop" then
                 state.automation.enabled = false; state.automation.status = "Dihentikan dari website"
                 state.StopAutoTrade("Dihentikan dari website"); receipt.ok = true; receipt.message = state.tradeMessage
@@ -5333,7 +6064,8 @@ do
         consume(post({action = "control", receipts = pending, metadata = briefMetadata(), automationVersion = policy.finishedVersion,
             tradeReport = state.TradeReport(), tradeStockRevision = state.tradeStockRevision or 0,
             control = {paused = state.paused, enabled = policy.enabled or state.WebTradeActive(), status = state.WebTradeActive() and state.WebTradeStatus() or policy.status, target = policy.targets and policy.targets[policy.cursor],
-                version = policy.version, active = ctx ~= nil, message = state.tradeMessage, batch = ctx and ctx.batchIndex, finished = ctx and ctx.finished}}))
+                version = policy.version, active = ctx ~= nil, message = state.tradeMessage, batch = ctx and ctx.batchIndex, finished = ctx and ctx.finished,
+                potion = state.GetPotionControl(), autoAccept = state.autoReceiveEnabled == true}}))
         lastControl = os.clock()
     end
     state.HandleWebCommand = command
@@ -5341,6 +6073,8 @@ do
     local closeReader = state.Close
     state.Close = function()
         if not state.alive then return end
+        state.Potion:Stop("Auto Potion dihentikan karena collector ditutup.")
+        state.SetAutoReceive(false)
         if state.SaveStatistics then state.SaveStatistics(true) end
         state.automation.enabled = false
         state.StopAutoTrade("Collector ditutup")
@@ -5434,6 +6168,8 @@ do
                     previousReport, reportRevision = nil, 0
                     state.automation.enabled = false
                     state.StopAutoTrade("Sesi web kedaluwarsa; Auto Trade dihentikan")
+                    state.Potion:Stop("Sesi web kedaluwarsa; Auto Potion dihentikan.")
+                    state.SetAutoReceive(false)
                 end
                 if state.transport.httpStatus == 401 or state.transport.httpStatus == 403 then
                     state.Close(); return
