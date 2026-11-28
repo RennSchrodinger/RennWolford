@@ -1,4 +1,4 @@
--- RennStats 1.16 | named mutation counts per completed catch period.
+-- RennStats 1.20 | named mutation counts per completed catch period.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -5551,15 +5551,16 @@ return function(getCollector, onChange, onConfirmed)
         if game.PlaceId ~= 121864768012064 then
             return nil, "Auto Potion tidak tersedia di tempat game ini."
         end
-        if game.PlaceVersion ~= 6291 then
-            return nil, "Auto Potion belum mendukung versi game " .. tostring(game.PlaceVersion) .. " (didukung: 6291)."
-        end
         local hash = "b186015f02e3c97d09969ad845e21c5eb1396c22fb30822ffe3aa3027a0806ec"
         local descendants = storage:GetDescendants()
-        for _, remote in ipairs(descendants) do
-            if remote:IsA("RemoteFunction") and remote:GetFullName():sub(-#("RF/" .. hash)) == "RF/" .. hash then
-                self.remote = remote
-                return remote
+        -- This captured hash is verified for build 6291 only. Other builds resolve
+        -- their action from the live controller instead of being rejected by version.
+        if game.PlaceVersion == 6291 then
+            for _, remote in ipairs(descendants) do
+                if remote:IsA("RemoteFunction") and remote:GetFullName():sub(-#("RF/" .. hash)) == "RF/" .. hash then
+                    self.remote = remote
+                    return remote
+                end
             end
         end
         -- Net remote hashes may change between sessions. Only resolve action names
