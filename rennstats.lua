@@ -1,4 +1,4 @@
--- RennStats 1.24 | v32 inventory/account workflow with current native trade.
+-- RennStats 1.25 | v32 inventory/account workflow with current native trade.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -3284,7 +3284,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.24",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.25",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -5816,7 +5816,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.24", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.25", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5828,7 +5828,7 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.24",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.25",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
                 complete = state.DataReady()}}
@@ -5880,13 +5880,13 @@ else
         if announce then pcall(post, {action = "goodbye"}, 5) end
         closeReader()
     end
-    -- Fast polling is limited to active/queued trade; normal control and inventory
-    -- keep the original v32 loop. No HTTP dispatcher or request lane is added.
+    -- This control worker also keeps the session alive while inventory encoding
+    -- or a native upload request yields. Each request still executes directly.
     spawnTask(function()
         local nextAt = 0
         while state.alive do
             task.wait(0.1)
-            if registered and fastTrade() and os.clock() >= nextAt then
+            if registered and os.clock() >= nextAt and (fastTrade() or os.clock() - lastControl >= 10) then
                 state.controlWake = false
                 local ok, reason = pcall(pollControl)
                 nextAt = os.clock() + (ok and 1 or 5)
