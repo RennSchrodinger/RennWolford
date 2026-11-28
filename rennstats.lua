@@ -3,7 +3,7 @@ local bootstrapOK, bootstrapEnv = pcall(function() return type(getgenv) == "func
 if not bootstrapOK or type(bootstrapEnv) ~= "table" then bootstrapEnv = _G end
 local bootstrapConfig = type(bootstrapEnv.RENNSTATS_CONFIG) == "table" and bootstrapEnv.RENNSTATS_CONFIG or {}
 local bootstrapKey = tostring(bootstrapEnv._rennkey or bootstrapConfig.Key or ""):match("^%s*(.-)%s*$") or ""
-local bootstrapStatus = {version = "1.20", phase = "starting", registered = false, startedAt = os.time()}
+local bootstrapStatus = {version = "1.21", phase = "starting", registered = false, startedAt = os.time()}
 bootstrapEnv.RENN_STATS_BOOT = bootstrapStatus
 local function bootstrapRedact(value)
     local text = tostring(value)
@@ -17,7 +17,7 @@ local function bootstrapRedact(value)
     return text
 end
 local function runCollector()
--- RennStats 1.20 | isolated startup, bounded HTTP, and native trade automation.
+-- RennStats 1.21 | isolated startup, bounded HTTP, and native trade automation.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -3318,7 +3318,7 @@ if not player then error("LocalPlayer belum tersedia setelah 60 detik", 0) end
 local playerGui = player:FindFirstChildOfClass("PlayerGui")
 local reuse = type(previous) == "table" and type(previous.bag) == "table" and previous.bag.userId == player.UserId
     and previous.playerGui == playerGui and type(previous.bag.authoritativeCategories) == "table"
-if type(previous) == "table" and type(previous.Close) == "function" then pcall(previous.Close) end
+if type(previous) == "table" and type(previous.Close) == "function" then pcall(previous.Close, {replacing = true}) end
 local state = {
     alive = true, paused = false, busy = false, queued = false, catalog = Core.catalog(),
     catalogReady = false, catalogFailures = 0, catalogPhase = "Menunggu discovery client", catalogModules = 0,
@@ -3328,7 +3328,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.20",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.21",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -3431,7 +3431,7 @@ state.Close = function()
         state.boot.registered = false
     end
     if state.StopAutoTrade then pcall(state.StopAutoTrade, "Collector ditutup") end
-    if state.RestoreTradeClient then state.RestoreTradeClient() end
+    if state.RestoreTradeClient then pcall(state.RestoreTradeClient) end
     state.alive = false
 
     local running = coroutine.running()
@@ -5657,12 +5657,12 @@ else
     env.RENN_STATS_SEQUENCE = math.floor(tonumber(env.RENN_STATS_SEQUENCE) or 0) + 1
     local clientInstance, clientSequence = env.RENN_STATS_INSTANCE, env.RENN_STATS_SEQUENCE
     local rawRequest
-    -- One independent thumbnail worker; it never delays inventory or trade.
+    -- Optional avatar refresh starts after the initial inventory publish.
     -- Only the local UserId is requested, without website keys or game cookies.
     do
         spawnTask(function()
             while state.alive do
-                while state.alive and not registered do task.wait(0.2) end
+                while state.alive and (not registered or not initialComplete) do task.wait(0.2) end
                 if not state.alive then return end
                 task.wait(2)
                 local ok,response=pcall(rawRequest,{Url="https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds="..player.UserId
@@ -5691,27 +5691,26 @@ else
         return (state.catalogReady or state.catalogLabelsReady) and not state.catalogApplying and snapshot ~= nil
             and snapshot.partial == false and snapshot.truncated ~= true
     end
-    local function httpError(message, code, revision)
-        return setmetatable({message = bootstrapRedact(message), status = code, revision = revision}, {__tostring = function(value) return value.message end})
+    local function httpError(message, code, revision, reason)
+        return setmetatable({message = bootstrapRedact(message), status = code, revision = revision, reason = reason}, {__tostring = function(value) return value.message end})
     end
     rawRequest = function(options, timeout)
-        local control, owner = options._control == true, {}
+        local laneName = options._control == true and "control" or "data"
         options._control = nil
+        state.httpLanes = state.httpLanes or {control = {}, data = {}}
+        local lane, owner = state.httpLanes[laneName], {}
         local deadline = os.clock() + (timeout or 15)
-        if control then state.controlRequestPending, state.controlWaiter = true, owner end
-        while state.alive and (state.httpBusy or not control and state.controlRequestPending) and os.clock() < deadline do task.wait(0.05) end
+        while state.alive and lane.busy and os.clock() < deadline do task.wait(0.05) end
         if not state.alive then error(httpError("Collector ditutup"), 0) end
-        if state.httpBusy or not control and state.controlRequestPending then
-            if state.controlWaiter == owner then state.controlRequestPending = false end
-            error(httpError("Request sebelumnya belum selesai; request baru tidak dikirim"), 0)
+        if lane.busy then
+            error(httpError("Request " .. laneName .. " sebelumnya belum selesai; request baru tidak dikirim"), 0)
         end
-        state.httpBusy, state.httpOwner = true, owner
+        lane.busy, lane.owner = true, owner
         local done, success, response = false, false, nil
         spawnTask(function()
             success, response = pcall(requestFn, options)
             done = true
-            if state.httpOwner == owner then state.httpBusy, state.httpOwner = false, nil end
-            if state.controlWaiter == owner then state.controlRequestPending = false end
+            if lane.owner == owner then lane.busy, lane.owner = false, nil end
         end)
         while not done and state.alive and os.clock() < deadline do task.wait(0.05) end
         if not done then error(httpError("HTTP belum merespons dalam batas waktu; request aktif tetap ditunggu"), 0) end
@@ -5726,7 +5725,7 @@ else
         payload.tradeStockRevision = state.tradeStockRevision or 0
         local body = HttpService:JSONEncode(payload)
         local response = rawRequest({Url = url .. "/api.php", Method = "POST", Timeout = timeout or 15,
-            _control = payload.action == "control",
+            _control = payload.action == "control" or payload.action == "hello" or payload.action == "goodbye" or payload.action == "heartbeat",
             Headers = {["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. key}, Body = body}, timeout)
         local responseBody = type(response) == "string" and response or type(response) == "table" and (response.Body or response.body)
         local code = type(response) == "table" and (response.StatusCode or response.Status or response.status_code) or nil
@@ -5738,7 +5737,14 @@ else
         state.transport.httpStatus = code
         if code ~= 200 then
             local detail = parsed and type(result) == "table" and type(result.error) == "string" and result.error or "Respons web belum valid"
-            error(httpError("HTTP " .. tostring(code or "unknown") .. ": " .. detail, code, parsed and type(result) == "table" and tonumber(result.revision) or nil), 0)
+            local reason = parsed and type(result) == "table" and result.reason or nil
+            if not reason and code == 409 then
+                if detail == "Sesi collector sudah diganti" or detail:find("Startup collector sudah diganti", 1, true)
+                    or detail:find("sesi lama tidak mengganti sesi aktif", 1, true) then reason = "session_replaced"
+                elseif detail == "Unggahan perlu dimulai kembali" then reason = "upload_restart" end
+            end
+            error(httpError("HTTP " .. tostring(code or "unknown") .. ": " .. detail, code,
+                parsed and type(result) == "table" and tonumber(result.revision) or nil, reason), 0)
         end
         if not parsed or type(result) ~= "table" then error(httpError("API mengembalikan respons bukan JSON; periksa URL atau proteksi hosting", code), 0) end
         if result.ok ~= true then error(httpError("Web menolak laporan: " .. tostring(result.error), code), 0) end
@@ -5912,7 +5918,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.20", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.21", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5924,7 +5930,7 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.20",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.21",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             lastError = state.lastError, startup = {phase = state.boot.phase, registered = state.boot.registered == true},
             progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
@@ -5932,7 +5938,7 @@ else
     end
     local function registrationMetadata()
         return {username = player.Name, displayName = player.DisplayName, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.20",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.21",
             progress = {phase = "Mendaftarkan akun", complete = false}}
     end
     local lastControlMetadata = -math.huge
@@ -5970,13 +5976,16 @@ else
     state.HandleWebCommand = command
     state.WebReceipts = receipts
     local closeReader = state.Close
-    state.Close = function()
-        if not state.alive then return end
-        state.SetAutoReceive(false)
-        if state.SaveStatistics then state.SaveStatistics(true) end
+    state.Close = function(options)
+        if not state.alive or state.closing then return end
+        state.closing = true
+        local announce = registered and not (type(options) == "table" and (options.replacing or options.silent))
+        registered = false
+        pcall(state.SetAutoReceive, false)
+        if state.SaveStatistics then pcall(state.SaveStatistics, true) end
         state.automation.enabled = false
-        state.StopAutoTrade("Collector ditutup")
-        if registered then pcall(post, {action = "goodbye"}, 5); registered = false end
+        pcall(state.StopAutoTrade, "Collector ditutup")
+        if announce then pcall(post, {action = "goodbye"}, 5) end
         closeReader()
     end
     spawnTask(function()
@@ -5993,13 +6002,13 @@ else
                     failed = math.min(failed + 1, 6)
                     state.ReportIssue("web-control", reason)
                     local code = type(reason) == "table" and reason.status or nil
-                    if code == 401 or code == 403 or code == 409 then state.Close(); return end
+                    if code == 401 or code == 403 or code == 409 and reason.reason == "session_replaced" then state.Close({silent = true}); return end
                     if code == 410 then
                         resetRegistration()
                     end
                 end
                 local interval = fastTrade() and 1 or 10
-                nextAt = os.clock() + (failed > 0 and math.min(60, interval * 2 ^ failed) or interval)
+                nextAt = os.clock() + (failed > 0 and math.min(10, interval * 2 ^ failed) or interval)
             end
         end
     end)
@@ -6103,12 +6112,17 @@ else
                     reportRevision = math.max(reportRevision, type(err) == "table" and err.revision or 0)
                     initialComplete = false
                 end
-                if code == 409 then state.Close(); return end
+                if code == 409 then
+                    if err.reason == "session_replaced" then state.Close({silent = true}); return end
+                    -- An upload conflict does not invalidate the collector session.
+                    previousReport, upload, lastVersion = nil, nil, nil
+                    initialComplete = false
+                end
                 if code == 410 then
                     resetRegistration()
                 end
                 if code == 401 or code == 403 then
-                    state.Close(); return
+                    state.Close({silent = true}); return
                 end
             end
             task.wait(not registered and math.min(30, 3 * 2 ^ math.max(0, failures - 1)) or math.min(60, 10 * 2 ^ failures))
@@ -6158,7 +6172,7 @@ if not succeeded then
         partial.lastError = bootstrapStatus.message
         if type(partial.Close) == "function" then pcall(partial.Close) end
     end
-    if type(warn) == "function" then pcall(warn, "[RennStats 1.20][startup] " .. bootstrapStatus.message) end
+    if type(warn) == "function" then pcall(warn, "[RennStats 1.21][startup] " .. bootstrapStatus.message) end
     return nil
 end
 return result
