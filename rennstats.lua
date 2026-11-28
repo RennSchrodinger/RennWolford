@@ -1,25 +1,4 @@
--- RennStats 1.23 | Auto Trade local panel.
-local function runBundledCollector()
--- RennStats protected startup. No website key is written to diagnostics.
-local bootstrapOK, bootstrapEnv = pcall(function() return type(getgenv) == "function" and getgenv() or _G end)
-if not bootstrapOK or type(bootstrapEnv) ~= "table" then bootstrapEnv = _G end
-local bootstrapConfig = type(bootstrapEnv.RENNSTATS_CONFIG) == "table" and bootstrapEnv.RENNSTATS_CONFIG or {}
-local bootstrapKey = tostring(bootstrapEnv._rennkey or bootstrapConfig.Key or ""):match("^%s*(.-)%s*$") or ""
-local bootstrapStatus = {version = "1.23", phase = "starting", registered = false, startedAt = os.time()}
-bootstrapEnv.RENN_STATS_BOOT = bootstrapStatus
-local function bootstrapRedact(value)
-    local text = tostring(value)
-    if bootstrapKey ~= "" then text = text:gsub(bootstrapKey:gsub("(%W)", "%%%1"), "[key]") end
-    text = text:gsub("[%c]", " ")
-    if #text > 800 then
-        local cut = 800
-        while cut > 0 and text:byte(cut + 1) >= 128 and text:byte(cut + 1) < 192 do cut = cut - 1 end
-        text = text:sub(1, cut)
-    end
-    return text
-end
-local function runCollector()
--- RennStats 1.23 | progressive inventory delivery and native trade automation.
+-- RennStats 1.24 | v32 inventory/account workflow with current native trade.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -2756,24 +2735,6 @@ local Core = (function()
         end
         return true
     end
-    function M.httpDrivers(globals, fallback)
-        local result, seen = {}, {}
-        local function add(value)
-            if type(value) == "function" and not seen[value] then seen[value] = true; table.insert(result, value) end
-        end
-        globals, fallback = globals or {}, fallback or {}
-        -- Keep the reference executor preference: top-level request/http_request
-        -- precede namespace fallbacks such as syn.request and http.request.
-        add(globals.request); add(globals.http_request)
-        add(fallback.request); add(fallback.http_request)
-        for _, context in ipairs({globals, fallback}) do
-            for _, name in ipairs({"syn", "http", "fluxus"}) do
-                local namespace = context[name]
-                if type(namespace) == "table" then add(namespace.request) end
-            end
-        end
-        return result
-    end
     function M.tradeInventoryDelta(before, after)
         local result = {}
         for uuid, quantity in pairs(before or {}) do
@@ -3296,16 +3257,7 @@ local CONFIG = {
     InventoryReader = nil,
 }
 
-local env = bootstrapEnv
-do
-    local retired = env.RENN_AUTO_POTION
-    if type(retired) == "table" and type(retired.Close) == "function" then pcall(retired.Close, retired) end
-    local scanner = env.RENN_POTION_SCANNER
-    if type(scanner) == "table" and type(scanner.Close) == "function" then pcall(scanner.Close, scanner) end
-    local capture = env.RENN_POTION_CAPTURE
-    if type(capture) == "table" then capture.listener = nil end
-    env.RENN_AUTO_POTION, env.RENN_AUTO_POTION_PENDING, env.RENN_POTION_SCANNER, env.RENN_POTION_CAPTURE = nil, nil, nil, nil
-end
+local env = (type(getgenv) == "function" and getgenv()) or _G
 -- Stop any recorder left by a previous execute. A fresh client session is still
 -- needed to remove a previously installed executor hook completely.
 if type(env.RENN_EQUIP_CAPTURE) == "table" then env.RENN_EQUIP_CAPTURE.listener = nil end
@@ -3318,10 +3270,8 @@ local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
-local playerDeadline = os.clock() + 60
-while not player and os.clock() < playerDeadline do task.wait(0.1); player = Players.LocalPlayer end
-if not player then error("LocalPlayer belum tersedia setelah 60 detik", 0) end
-local playerGui = player:FindFirstChildOfClass("PlayerGui")
+while not player do task.wait(); player = Players.LocalPlayer end
+local playerGui = player:WaitForChild("PlayerGui")
 local reuse = type(previous) == "table" and type(previous.bag) == "table" and previous.bag.userId == player.UserId
     and previous.playerGui == playerGui and type(previous.bag.authoritativeCategories) == "table"
 if type(previous) == "table" and type(previous.Close) == "function" then pcall(previous.Close, {replacing = true}) end
@@ -3334,7 +3284,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.23",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.24",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -3345,16 +3295,6 @@ if reuse then
     state.reusedCache = true
 end
 
-state.boot = bootstrapStatus
-state.ReportIssue = function(stage, reason)
-    local message = bootstrapRedact(reason)
-    state.lastError = message
-    state.boot.issueStage, state.boot.message = stage, message
-    if state.boot.lastWarning ~= message or os.clock() - (state.boot.lastWarningAt or 0) >= 30 then
-        state.boot.lastWarning, state.boot.lastWarningAt = message, os.clock()
-        if type(warn) == "function" then pcall(warn, "[RennStats " .. state.collectorVersion .. "][" .. stage .. "] " .. message) end
-    end
-end
 local function connect(signal, callback, bucket)
     local connection = signal:Connect(callback)
     table.insert(bucket or state.connections, connection)
@@ -3366,7 +3306,7 @@ local function spawnTask(callback)
         state.tasks[running] = true
         local ok, err = pcall(callback)
         state.tasks[running] = nil
-        if not ok and state.alive then state.ReportIssue("worker", err) end
+        if not ok and state.alive then state.lastError = tostring(err) end
     end)
     state.tasks[thread] = true
     return thread
@@ -3432,10 +3372,6 @@ state.SetRecorderControls = function() end
 
 state.Close = function()
     if not state.alive then return end
-    if state.boot then
-        if state.boot.phase ~= "failed" then state.boot.phase = "closed" end
-        state.boot.registered = false
-    end
     if state.StopAutoTrade then pcall(state.StopAutoTrade, "Collector ditutup") end
     if state.RestoreTradeClient then pcall(state.RestoreTradeClient) end
     state.alive = false
@@ -3466,7 +3402,6 @@ local function describeShape(value)
     return "{" .. table.concat(keys, ", ") .. "}"
 end
 local function guiScope(node, selected, confirmed)
-    if not playerGui then return false, "PlayerGui belum tersedia" end
     if not node or not node:IsA("ScrollingFrame") then return false, "Area tas harus ScrollingFrame" end
     local localGui = node:IsDescendantOf(playerGui)
     local visible, blocked, cursor, hiddenPath = true, false, node, nil
@@ -3498,7 +3433,6 @@ state.SelectInventoryGui = function(node)
     return true, "Daftar tas dipilih: " .. node:GetFullName()
 end
 state.findAutomaticInventoryGui = function()
-    if not playerGui then return end
     if state.guiInventoryRoot and state.guiInventoryRoot:IsDescendantOf(playerGui) then return end
     for _, path in ipairs(CONFIG.AutoInventoryGuiPaths) do
         local node = playerGui
@@ -3512,7 +3446,6 @@ state.findAutomaticInventoryGui = function()
     end
 end
 state.PickInventoryAtPosition = function(x, y)
-    if not playerGui then return false, "PlayerGui belum tersedia" end
     local ok, hits = pcall(playerGui.GetGuiObjectsAtPosition, playerGui, x, y)
     if not ok then return false, "Pembacaan posisi GUI gagal: " .. tostring(hits) end
     for _, hit in ipairs(hits) do
@@ -3976,7 +3909,7 @@ local function readEquipment(inventory, equipmentCache)
         .. "\nField enchant rod aktif:\n" .. table.concat(equipment.rod.enchantFields or {}, "\n")
     end
 end
-state.tradeMessage = state.localOnly and "Pilih target dan item di panel lokal." or "Kontrol trade tersedia melalui website."
+state.tradeMessage = "Kontrol trade tersedia melalui website."
 state.TradeChoices = function(completed)
     local read = completed or state.completedRead
     local inventory = read and read.isolated and read.inventory or state.currentInventory
@@ -5035,8 +4968,7 @@ local function definitionWake(delay)
     state.definitionWakeThread = spawnTask(function()
         task.wait(math.max(0, due - os.clock()))
         state.definitionWakeThread = nil; state.definitionWakeAt = nil
-        if state.alive and state.catalogBuilding then definitionWake(0.25)
-        elseif state.alive and state.ResolveDefinitions then state.ResolveDefinitions() end
+        if state.alive and not state.catalogBuilding and state.ResolveDefinitions then state.ResolveDefinitions() end
     end)
 end
 state.QueueDefinitions = function(requests)
@@ -5640,15 +5572,14 @@ if state.localOnly then
     env._rennkey = nil
     env.RENNSTATS_CONFIG = nil
     state.transport = {status = "Panel lokal aktif", sentBytes = 0, failures = 0}
-    state.boot.phase = "local"
 else
     local config = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG or {}
     local url = tostring(config.Url or "https://rennstats.rennhsg.my.id"):gsub("/+$", "")
-    local key = tostring(env._rennkey or config.Key or ""):match("^%s*(.-)%s*$") or ""
+    local key = tostring(env._rennkey or config.Key or "")
     env._rennkey = nil
     env.RENNSTATS_CONFIG = nil
-    local drivers = Core.httpDrivers(env, {request = request, http_request = http_request, syn = syn, http = http, fluxus = fluxus})
-    local driverIndex, requestFn = 1, drivers[1]
+    local requestFn = env.request or env.http_request or request or http_request
+        or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request)
     local session = HttpService:GenerateGUID(false)
     state.fishingRunId=session
     local upload, registered, lastVersion, lastFull, failures, initialComplete = nil, false, nil, 0, 0, false
@@ -5659,21 +5590,13 @@ else
     local function reportCheckpoint() (state.sharedCheckpoint or reportBudget)() end
     local seenCommands, receipts, acknowledged = {}, {}, {}
     state.transport = {status = "Menunggu konfigurasi", sentBytes = 0, failures = 0}
-    state.boot.phase = "registering"
-    if type(env.RENN_STATS_INSTANCE) ~= "string" or not env.RENN_STATS_INSTANCE:match("^[%x%-]+$") or #env.RENN_STATS_INSTANCE < 32 or #env.RENN_STATS_INSTANCE > 40 then env.RENN_STATS_INSTANCE = HttpService:GenerateGUID(false) end
-    env.RENN_STATS_SEQUENCE = math.floor(tonumber(env.RENN_STATS_SEQUENCE) or 0) + 1
-    local clientInstance, clientSequence = env.RENN_STATS_INSTANCE, env.RENN_STATS_SEQUENCE
-    local rawRequest
-    -- Optional avatar refresh starts after the initial inventory publish.
+    -- One independent thumbnail worker; it never delays inventory or trade.
     -- Only the local UserId is requested, without website keys or game cookies.
-    do
+    if type(requestFn)=="function" then
         spawnTask(function()
             while state.alive do
-                while state.alive and (not registered or not initialComplete) do task.wait(0.2) end
-                if not state.alive then return end
-                task.wait(2)
-                local ok,response=pcall(rawRequest,{Url="https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds="..player.UserId
-                    .."&size=150x150&format=Png&isCircular=false",Method="GET",Timeout=8,Headers={Accept="application/json"}}, 8)
+                local ok,response=pcall(requestFn,{Url="https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds="..player.UserId
+                    .."&size=150x150&format=Png&isCircular=false",Method="GET",Timeout=8,Headers={Accept="application/json"}})
                 local avatar
                 if ok and type(response)=="table" and tonumber(response.StatusCode or response.Status or response.status_code)==200 then
                     local raw=response.Body or response.body
@@ -5695,51 +5618,34 @@ else
     end
     state.PublishReady = function()
         local snapshot = state.snapshot
-        -- The progressive report validates each published row itself. A failed
-        -- enchant/rarity label module must not hide independently resolved items.
-        return not state.catalogApplying and snapshot ~= nil
+        return (state.catalogReady or state.catalogLabelsReady) and not state.catalogApplying and snapshot ~= nil
             and snapshot.partial == false and snapshot.truncated ~= true
     end
     local function httpError(message, code, revision, reason)
-        return setmetatable({message = bootstrapRedact(message), status = code, revision = revision, reason = reason}, {__tostring = function(value) return value.message end})
-    end
-    -- Follow the reference script: execute HTTP in the calling worker.
-    rawRequest = function(options)
-        if not state.alive then error(httpError("Collector ditutup"), 0) end
-        local success, response = pcall(requestFn, options)
-        if not success then
-            if options.Method == "POST" and #drivers > 1 then driverIndex = driverIndex % #drivers + 1; requestFn = drivers[driverIndex] end
-            error(httpError("Executor gagal menjalankan HTTP: " .. tostring(response)), 0)
-        end
-        return response
+        return setmetatable({message = message, status = code, revision = revision, reason = reason},
+            {__tostring = function(value) return value.message end})
     end
     local function post(payload, timeout)
+        if not state.alive then error("Collector ditutup", 0) end
+        state.transport.httpStatus = nil
         payload.userId, payload.session = player.UserId, session
         payload.tradeStockRevision = state.tradeStockRevision or 0
         local body = HttpService:JSONEncode(payload)
-        local response = rawRequest({Url = url .. "/api.php", Method = "POST", Timeout = timeout or 15,
-            Headers = {["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. key}, Body = body}, timeout)
-        local responseBody = type(response) == "string" and response or type(response) == "table" and (response.Body or response.body)
-        local code = type(response) == "table" and (response.StatusCode or response.Status or response.status_code) or nil
-        code = tonumber(code) or type(code) == "string" and tonumber(code:match("^%s*(%d%d%d)")) or nil
-        local parsed, result = false, nil
-        if type(responseBody) == "string" then parsed, result = pcall(HttpService.JSONDecode, HttpService, responseBody) end
-        if not code and parsed and type(result) == "table" and result.ok == true
-            and (type(response) ~= "table" or response.Success ~= false) then code = 200 end
+        local response = requestFn({Url = url .. "/api.php", Method = "POST", Timeout = timeout or 15,
+            Headers = {["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. key}, Body = body})
+        if type(response) ~= "table" then error("Respons HTTP kosong", 0) end
+        local code = tonumber(response.StatusCode or response.Status or response.status_code)
         state.transport.httpStatus = code
         if code ~= 200 then
-            local detail = parsed and type(result) == "table" and type(result.error) == "string" and result.error or "Respons web belum valid"
-            local reason = parsed and type(result) == "table" and result.reason or nil
-            if not reason and code == 409 then
-                if detail == "Sesi collector sudah diganti" or detail:find("Startup collector sudah diganti", 1, true)
-                    or detail:find("sesi lama tidak mengganti sesi aktif", 1, true) then reason = "session_replaced"
-                elseif detail == "Unggahan perlu dimulai kembali" then reason = "upload_restart" end
-            end
-            error(httpError("HTTP " .. tostring(code or "unknown") .. ": " .. detail, code,
-                parsed and type(result) == "table" and tonumber(result.revision) or nil, reason), 0)
+            local decoded, failure = pcall(HttpService.JSONDecode, HttpService, response.Body or response.body or "")
+            local detail = decoded and type(failure) == "table" and type(failure.error) == "string" and failure.error or nil
+            state.transport.serverRevision = decoded and type(failure) == "table" and tonumber(failure.revision) or nil
+            if detail then detail = detail:gsub(key:gsub("(%W)", "%%%1"), "[key]"):gsub("[%c]", " "):sub(1, 240) end
+            error(httpError("HTTP " .. tostring(code or "unknown") .. (detail and (": " .. detail) or ""), code,
+                state.transport.serverRevision, decoded and type(failure) == "table" and failure.reason or nil), 0)
         end
-        if not parsed or type(result) ~= "table" then error(httpError("API mengembalikan respons bukan JSON; periksa URL atau proteksi hosting", code), 0) end
-        if result.ok ~= true then error(httpError("Web menolak laporan: " .. tostring(result.error), code), 0) end
+        local result = HttpService:JSONDecode(response.Body or response.body or "")
+        if type(result) ~= "table" or result.ok ~= true then error("Web menolak laporan: " .. tostring(result and result.error), 0) end
         state.transport.sentBytes = state.transport.sentBytes + #body
         return result
     end
@@ -5910,7 +5816,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.23", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.24", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5921,68 +5827,43 @@ else
     end
     local function briefMetadata()
         local snapshot = state.snapshot
-        local phase = "Membaca inventori"
-        if upload then
-            phase = upload.part > upload.total and "Menyimpan inventori"
-                or "Mengunggah inventori " .. tostring(upload.part) .. "/" .. tostring(upload.total)
-        elseif snapshot and snapshot.partial ~= false then phase = "Menunggu data inventori lengkap"
-        elseif snapshot and lastVersion == nil then phase = "Menyiapkan unggahan inventori"
-        elseif snapshot then phase = state.DataReady() and "Siap" or "Memetakan informasi item" end
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.23",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.24",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
-            lastError = state.lastError, startup = {phase = state.boot.phase, registered = state.boot.registered == true},
-            progress = {phase = phase, complete = lastVersion ~= nil and not upload and state.DataReady()}}
+            progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
+                complete = state.DataReady()}}
     end
-    local lastControlMetadata, lastControl = -math.huge, -math.huge
+    local lastControl = 0
     local function fastTrade()
         return state.autoTrade ~= nil or state.autoReceive ~= nil or state.pendingTradeAccept ~= nil
             or state.WebTradeActive() or os.clock() < (state.tradeFastUntil or 0)
     end
     local function pollControl()
-        if state.controlBusy or os.clock() < (state.controlRetryAt or 0) or os.clock() - lastControl < 1 then return end
+        if state.controlBusy or os.clock() - lastControl < 1 then return end
         state.controlBusy = true
         local ok, reason = pcall(function()
-        local pending, incoming = {}, {}
-        for _, value in pairs(receipts) do table.insert(pending, value) end
-        for _, value in pairs(state.receiveReports) do table.insert(incoming, value) end
-        local ctx, policy = state.autoTrade, state.automation
-        local control = {paused = state.paused, enabled = policy.enabled or state.WebTradeActive(),
-            status = state.WebTradeActive() and state.WebTradeStatus() or policy.status,
-            target = policy.targets and policy.targets[policy.cursor], version = policy.version,
-            active = ctx ~= nil or state.autoReceive ~= nil, message = state.tradeMessage,
-            batch = ctx and ctx.batchIndex, finished = ctx and ctx.finished, autoAccept = state.autoReceiveEnabled == true}
-        local payload = {action = "control", receipts = pending, receiveReports = incoming,
-            automationVersion = policy.finishedVersion, tradeReport = state.TradeReport(), control = control}
-        if not fastTrade() or os.clock() - lastControlMetadata >= 10 then
-            local ok, value = pcall(briefMetadata)
-            if ok then payload.metadata = value else state.ReportIssue("metadata", value) end
-            lastControlMetadata = os.clock()
-        end
-        consume(post(payload))
-        lastControl = os.clock()
+            local pending, incoming = {}, {}
+            for _, value in pairs(receipts) do table.insert(pending, value) end
+            for _, value in pairs(state.receiveReports) do table.insert(incoming, value) end
+            local ctx, policy = state.autoTrade, state.automation
+            consume(post({action = "control", receipts = pending, metadata = briefMetadata(), automationVersion = policy.finishedVersion,
+                tradeReport = state.TradeReport(), receiveReports = incoming, tradeStockRevision = state.tradeStockRevision or 0,
+                control = {paused = state.paused, enabled = policy.enabled or state.WebTradeActive(),
+                    status = state.WebTradeActive() and state.WebTradeStatus() or policy.status,
+                    target = policy.targets and policy.targets[policy.cursor], version = policy.version,
+                    active = ctx ~= nil or state.autoReceive ~= nil, message = state.tradeMessage,
+                    batch = ctx and ctx.batchIndex, finished = ctx and ctx.finished, autoAccept = state.autoReceiveEnabled == true}}))
+            lastControl = os.clock()
         end)
         state.controlBusy = false
-        if not ok then state.controlRetryAt = os.clock() + 10; error(reason, 0) end
-        state.controlRetryAt = nil
+        if not ok then error(reason, 0) end
     end
     local function resetRegistration()
-        registered, upload, lastVersion, lastFull, initialComplete = false, nil, nil, 0, false
-        previousReport, reportRevision, lastTradeStockRevision = nil, 0, 0
-        state.boot.registered, state.boot.phase = false, "registering"
+        registered, upload, lastVersion, initialComplete = false, nil, nil, false
+        previousReport, reportRevision = nil, 0
         state.automation.enabled = false
-        state.StopAutoTrade("Sesi web kedaluwarsa; pengiriman ditahan")
+        state.StopAutoTrade("Sesi web kedaluwarsa; Auto Trade dihentikan")
         state.SetAutoReceive(false)
-    end
-    local function syncControl()
-        local ok, reason = pcall(pollControl)
-        if ok then return end
-        local code = type(reason) == "table" and reason.status or nil
-        -- Authentication and session ownership still stop publication. Optional
-        -- trade/control failures do not invalidate an already completed read.
-        if code == 401 or code == 403 or code == 410
-            or code == 409 and reason.reason == "session_replaced" then error(reason, 0) end
-        state.ReportIssue("web-control", reason)
     end
     state.HandleWebCommand = command
     state.WebReceipts = receipts
@@ -5999,57 +5880,40 @@ else
         if announce then pcall(post, {action = "goodbye"}, 5) end
         closeReader()
     end
+    -- Fast polling is limited to active/queued trade; normal control and inventory
+    -- keep the original v32 loop. No HTTP dispatcher or request lane is added.
     spawnTask(function()
-        local nextAt, failed = 0, 0
+        local nextAt = 0
         while state.alive do
-            if not registered or not fastTrade() then task.wait(0.1)
-            else
-                while state.alive and os.clock() < nextAt and (not state.controlWake or failed > 0) do task.wait(0.1) end
-                if not state.alive then return end
+            task.wait(0.1)
+            if registered and fastTrade() and os.clock() >= nextAt then
                 state.controlWake = false
                 local ok, reason = pcall(pollControl)
-                if ok then failed = 0
-                else
-                    failed = math.min(failed + 1, 6)
-                    state.ReportIssue("web-control", reason)
+                nextAt = os.clock() + (ok and 1 or 5)
+                if not ok then
+                    state.lastError = tostring(reason)
                     local code = type(reason) == "table" and reason.status or nil
                     if code == 401 or code == 403 or code == 409 and reason.reason == "session_replaced" then state.Close({silent = true}); return end
-                    if code == 410 then
-                        resetRegistration()
-                    end
+                    if code == 410 then resetRegistration() end
                 end
-                local interval = fastTrade() and 1 or 10
-                nextAt = os.clock() + (failed > 0 and math.min(10, interval * 2 ^ failed) or interval)
             end
         end
     end)
     spawnTask(function()
-        if not url:match("^https://[^/]+") or key == "" then
-            state.transport.status = key == "" and "Kunci collector belum diisi" or "URL website harus menggunakan HTTPS"
-            state.ReportIssue("configuration", state.transport.status)
+        if not url:match("^https://[^/]+") or key == "" or type(requestFn) ~= "function" then
+            state.transport.status = "Atur URL HTTPS dan Key dari website; executor memerlukan request/http_request"
             return
-        end
-        while state.alive and type(requestFn) ~= "function" do
-            drivers = Core.httpDrivers(env, {request = request, http_request = http_request, syn = syn, http = http, fluxus = fluxus})
-            driverIndex, requestFn = 1, drivers[1]
-            if not requestFn then
-                state.ReportIssue("http-driver", "Executor belum menyediakan fungsi HTTP; menunggu request/http_request")
-                task.wait(5)
-            end
         end
         while state.alive do
             local ok, err = pcall(function()
                 if not registered then
-                    state.boot.phase = "registering"
-                    local hello = post({action = "hello", metadata = briefMetadata(), clientInstance = clientInstance, clientSequence = clientSequence})
-                    registered = true
-                    state.boot.registered, state.boot.phase = true, "registered"
+                    local hello = post({action = "hello", metadata = briefMetadata()})
                     supportsDelta = hello.inventoryDelta == 1
-                    state.autoReceiveDesired = true; state.controlWake = true
-                    local consumed, reason = pcall(consume, hello)
-                    if not consumed then state.ReportIssue("web-controls", reason) end
+                    consume(hello); registered = true
+                    state.autoReceiveDesired = true
                 end
-                syncControl()
+                pollControl()
+                if state.SendStatistics then state.SendStatistics() end
                 local progressDue = not initialComplete and (lastVersion == nil or state.revision ~= lastVersion or state.DataReady())
                 local tradeDue = (state.tradeStockRevision or 0) > lastTradeStockRevision
                 local changedDue = supportsDelta and state.revision ~= lastVersion
@@ -6081,9 +5945,9 @@ else
                             total = #chunks, report=report, full=full, complete = inventory.mappingComplete == true, stockRevision = snapshot.tradeStockRevision or 0}
                     end
                     while state.alive and registered and upload and upload.part <= upload.total do
-                        if os.clock() - lastControl >= 5 then syncControl() end
-                        local currentUpload = upload
-                        local part = upload.part
+                        if os.clock() - lastControl >= 5 then pollControl() end
+                        if not registered or not upload then return end
+                        local currentUpload, part = upload, upload.part
                         local response = post({action = "upload", uploadId = upload.id, part = part, total = upload.total,
                             chunk = upload.chunks[part]})
                         if not registered or upload ~= currentUpload then return end
@@ -6108,12 +5972,6 @@ else
                         initialComplete = initialComplete or upload.complete; upload = nil
                     end
                 end
-                -- Inventory is the first bulk publish. Optional statistics can
-                -- fail or time out without holding the first snapshot behind it.
-                if lastVersion ~= nil and state.SendStatistics then
-                    local sampled, reason = pcall(state.SendStatistics)
-                    if not sampled then state.ReportIssue("statistics", reason) end
-                end
                 failures = 0; state.transport.status = state.DataReady() and "Terhubung" or "Terhubung; inventori sedang dimuat"
                 state.transport.lastSentAt = os.time()
                 -- Commands already acknowledged by the server are safe to forget locally.
@@ -6122,28 +5980,23 @@ else
             if not state.alive then return end
             if not ok then
                 failures = math.min(failures + 1, 6); state.transport.failures = state.transport.failures + 1
-                state.transport.status = bootstrapRedact(err)
-                state.ReportIssue(registered and "web-upload" or "web-registration", err)
+                state.transport.status = tostring(err)
+                state.lastError = tostring(err)
                 local code = type(err) == "table" and err.status or nil
                 if code == 412 then
                     previousReport, upload, lastVersion = nil, nil, nil
-                    reportRevision = math.max(reportRevision, type(err) == "table" and err.revision or 0)
+                    reportRevision = math.max(reportRevision, err.revision or 0)
                     initialComplete = false
                 end
                 if code == 409 then
-                    if err.reason == "session_replaced" then state.Close({silent = true}); return end
-                    -- An upload conflict does not invalidate the collector session.
+                    if err.reason ~= "upload_restart" then state.Close({silent = true}); return end
                     previousReport, upload, lastVersion = nil, nil, nil
                     initialComplete = false
                 end
-                if code == 410 then
-                    resetRegistration()
-                end
-                if code == 401 or code == 403 then
-                    state.Close({silent = true}); return
-                end
+                if code == 410 then resetRegistration() end
+                if code == 401 or code == 403 then state.Close({silent = true}); return end
             end
-            task.wait(not registered and math.min(30, 3 * 2 ^ math.max(0, failures - 1)) or math.min(60, 10 * 2 ^ failures))
+            task.wait(math.min(60, 10 * 2 ^ failures))
         end
     end)
 end
@@ -6161,424 +6014,28 @@ spawnTask(function()
         task.wait(2)
     end
 end)
--- INVENTORY STARTUP: initial read and recovery follow the baseline ZIP independently.
+-- INVENTORY STARTUP: v32 account/inventory workflow.
 spawnTask(function()
-    local function attempt(stage, callback)
-        local ok, reason = pcall(callback)
-        if not ok then state.ReportIssue(stage, reason) end
-    end
-    attempt("inventory-observer", startInventoryObserver)
-    attempt("discovery", discoverClient)
-    attempt("inventory", function() refresh(true) end)
-    attempt("catalog", buildCatalog)
+    startInventoryObserver()
+    discoverClient()
+    refresh(true)
+    buildCatalog()
 end)
 spawnTask(function()
-    local function attempt(stage, callback)
-        local ok, reason = pcall(callback)
-        if not ok then state.ReportIssue(stage, reason) end
-    end
     local nextDiscover, nextCatalog = os.clock() + 10, os.clock() + 30
     while state.alive do
         task.wait(CONFIG.RefreshSeconds)
         if not state.alive then return end
-        if not playerGui then playerGui = player:FindFirstChildOfClass("PlayerGui"); state.playerGui = playerGui end
         if not state.client and os.clock() >= nextDiscover then
-            attempt("discovery", discoverClient); nextDiscover = os.clock() + 10
+            discoverClient(); nextDiscover = os.clock() + 10
         end
         if os.clock() >= nextCatalog and (not state.catalogLabelsReady or state.catalogError
             or (state.snapshot and (state.snapshot.unresolved > 0 or state.snapshot.missingIcons > 0))) then
-            attempt("catalog", buildCatalog); nextCatalog = os.clock() + 30
+            buildCatalog(); nextCatalog = os.clock() + 30
         end
-        if not state.paused then attempt("inventory", refresh) end
+        if not state.paused then refresh() end
     end
 end)
 -- END INVENTORY STARTUP
-return state
 -- END COLLECTOR BODY
-end
-local succeeded, result = pcall(runCollector)
-if not succeeded then
-    bootstrapStatus.phase, bootstrapStatus.message = "failed", bootstrapRedact(result)
-    local partial = bootstrapEnv.RENN_STATS
-    if type(partial) == "table" and partial.boot == bootstrapStatus then
-        partial.lastError = bootstrapStatus.message
-        if type(partial.Close) == "function" then pcall(partial.Close) end
-    end
-    if type(warn) == "function" then pcall(warn, "[RennStats 1.23][startup] " .. bootstrapStatus.message) end
-    return nil
-end
-return result
-
-end
--- END BUNDLED COLLECTOR
-
--- Local control panel for the existing RennStats trade engine.
-local Players = game:GetService("Players")
-local player = Players.LocalPlayer
-assert(player, "Jalankan panel pada klien Roblox.")
-
-local playerGui = player:WaitForChild("PlayerGui")
-local env = type(getgenv) == "function" and getgenv() or _G
-env.RENN_TRADE_REMOTE_REPORT = nil
-env.RENN_TRADE_CLIENT_INSPECTION = nil
-local priorCapture = env.RENN_TRADE_ACCEPT_CAPTURE
-if type(priorCapture) == "table" then
-    priorCapture.listener = nil
-    priorCapture.targets = nil
-end
-local priorAcceptResult = env.RENN_TRADE_ACCEPT_RESULT
-if type(priorAcceptResult) == "table" then priorAcceptResult.pending = nil end
-local priorNativeAccept = env.RENN_TRADE_NATIVE_ACCEPT
-if type(priorNativeAccept) == "table" then priorNativeAccept.pending = nil end
-local previous = playerGui:FindFirstChild("RennStatsLocalTrade")
-if previous then
-    local current = env.RENN_STATS
-    assert(type(current) ~= "table" or not current.autoTrade and not current.autoReceive and not current.pendingTradeAccept
-        and (current.tradeOutstanding or 0) == 0,
-        "Tunggu trade aktif selesai sebelum mengganti panel.")
-    previous:Destroy()
-end
-
-local function create(className, parent, properties)
-    local instance = Instance.new(className)
-    for key, value in pairs(properties) do instance[key] = value end
-    instance.Parent = parent
-    return instance
-end
-
-local gui = create("ScreenGui", playerGui, {
-    Name = "RennStatsLocalTrade", ResetOnSpawn = false, DisplayOrder = -1,
-})
-local panel = create("Frame", gui, {
-    AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 12),
-    Size = UDim2.new(1, -24, 1, -24), BackgroundColor3 = Color3.fromRGB(24, 32, 39),
-    BorderSizePixel = 0,
-    ClipsDescendants = true,
-})
-create("UISizeConstraint", panel, {MaxSize = Vector2.new(440, 650)})
-create("UICorner", panel, {CornerRadius = UDim.new(0, 10)})
-
-local function field(className, name, text, y, height)
-    return create(className, panel, {
-        Name = name, Text = text, Position = UDim2.fromOffset(12, y),
-        Size = UDim2.new(1, -24, 0, height), BackgroundColor3 = Color3.fromRGB(42, 58, 70),
-        TextColor3 = Color3.fromRGB(237, 243, 248), Font = Enum.Font.Gotham,
-        TextSize = 13, BorderSizePixel = 0,
-    })
-end
-
-local title = field("TextLabel", "Title", "RennStats", 6, 30)
-title.BackgroundTransparency = 1
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Font = Enum.Font.GothamBold
-title.Size = UDim2.new(1, -174, 0, 30)
-local minimize = field("TextButton", "Minimize", "Ringkas", 6, 28)
-minimize.Position = UDim2.new(1, -152, 0, 6)
-minimize.Size = UDim2.fromOffset(70, 28)
-local close = field("TextButton", "Close", "Tutup", 6, 28)
-close.Position = UDim2.new(1, -76, 0, 6)
-close.Size = UDim2.fromOffset(64, 28)
-local loadButton = field("TextButton", "Load", "Muat ulang data", 44, 32)
-loadButton.Size = UDim2.new(1, -164, 0, 32)
-local autoAcceptButton = field("TextButton", "AutoAccept", "Auto Accept ON", 44, 32)
-autoAcceptButton.Position = UDim2.new(1, -146, 0, 44)
-autoAcceptButton.Size = UDim2.fromOffset(134, 32)
-local targetBox = field("TextBox", "Target", "", 84, 32)
-targetBox.PlaceholderText = "Username penerima di server ini"
-targetBox.ClearTextOnFocus = false
-targetBox.Size = UDim2.new(1, -24, 0, 32)
-local searchBox = field("TextBox", "Search", "", 124, 30)
-searchBox.PlaceholderText = "Cari item, misalnya Runic Enchant Stone"
-searchBox.ClearTextOnFocus = false
-searchBox.Size = UDim2.new(1, -114, 0, 30)
-local refreshButton = field("TextButton", "Refresh", "Muat item", 124, 30)
-refreshButton.Position = UDim2.new(1, -96, 0, 124)
-refreshButton.Size = UDim2.fromOffset(84, 30)
-local list = create("ScrollingFrame", panel, {
-    Name = "Items", Position = UDim2.fromOffset(12, 162), Size = UDim2.new(1, -24, 0.32, 0),
-    BackgroundColor3 = Color3.fromRGB(17, 24, 30), BorderSizePixel = 0,
-    AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.fromOffset(0, 0),
-    ScrollBarThickness = 5, ScrollingDirection = Enum.ScrollingDirection.Y,
-})
-create("UIListLayout", list, {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
-local controls = create("Frame", panel, {
-    Position = UDim2.new(0, 12, 0.32, 170), Size = UDim2.new(1, -24, 0, 104),
-    BackgroundTransparency = 1,
-})
-local selection = field("TextLabel", "Selection", "Pilih item dari daftar.", 0, 30)
-selection.Parent = controls
-selection.Position = UDim2.fromOffset(0, 0)
-selection.Size = UDim2.new(1, 0, 0, 30)
-selection.TextWrapped = true
-selection.BackgroundTransparency = 1
-local quantity = field("TextBox", "Quantity", "1", 34, 30)
-quantity.Parent = controls
-quantity.Position = UDim2.fromOffset(0, 34)
-quantity.Size = UDim2.fromOffset(64, 30)
-quantity.ClearTextOnFocus = false
-local quantityLabel = field("TextLabel", "QuantityLabel", "Jumlah unit untuk dikirim", 34, 30)
-quantityLabel.Parent = controls
-quantityLabel.Position = UDim2.fromOffset(72, 34)
-quantityLabel.Size = UDim2.new(1, -72, 0, 30)
-quantityLabel.BackgroundTransparency = 1
-quantityLabel.TextXAlignment = Enum.TextXAlignment.Left
-local startButton = field("TextButton", "Start", "Kirim ke target", 72, 32)
-startButton.Parent = controls
-startButton.Position = UDim2.fromOffset(0, 72)
-startButton.Size = UDim2.new(0.5, -4, 0, 32)
-local stopButton = field("TextButton", "Stop", "Hentikan trade", 72, 32)
-stopButton.Parent = controls
-stopButton.Position = UDim2.new(0.5, 4, 0, 72)
-stopButton.Size = UDim2.new(0.5, -4, 0, 32)
-local output = create("ScrollingFrame", panel, {
-    Position = UDim2.new(0, 12, 0.32, 282), Size = UDim2.new(1, -24, 0.68, -294),
-    BackgroundColor3 = Color3.fromRGB(17, 24, 30), BorderSizePixel = 0,
-    AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.fromOffset(0, 0),
-    ScrollBarThickness = 5,
-})
-local statusText = create("TextLabel", output, {
-    Name = "Status", Position = UDim2.fromOffset(6, 6), Size = UDim2.new(1, -18, 0, 0),
-    AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
-    Text = "", TextWrapped = true, TextColor3 = Color3.fromRGB(221, 235, 243),
-    TextSize = 13, Font = Enum.Font.Gotham,
-    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-})
-local choices = {}
-local selectedKey, selectedName
-local busy, closed = false, false
-local ownedContext, ownedCollector
-local lastStatus
-local lastInventorySignature, lastInventoryMessage
-local lastRefreshRequest = 0
-local function showStatus(message)
-    statusText.Text = tostring(message)
-end
-
-local expandedSize = panel.Size
-local collapsed = false
-local function collapse(value)
-    collapsed = value
-    for _, child in ipairs(panel:GetChildren()) do
-        if child:IsA("GuiObject") and child ~= title and child ~= minimize and child ~= close then
-            child.Visible = not value
-        end
-    end
-    panel.Size = value and UDim2.fromOffset(300, 42) or expandedSize
-    title.Text = value and "RennStats" or "Auto Trade RennStats"
-    minimize.Text = value and "Buka" or "Ringkas"
-end
-minimize.Activated:Connect(function() collapse(not collapsed) end)
-
-local autoAccept = true
-autoAcceptButton.Activated:Connect(function()
-    autoAccept = not autoAccept
-    autoAcceptButton.Text = autoAccept and "Auto Accept ON" or "Auto Accept OFF"
-    local state = env.RENN_STATS
-    if type(state) == "table" and state.localOnly and type(state.SetAutoReceive) == "function" then
-        local ok, reason = pcall(state.SetAutoReceive, autoAccept)
-        if not ok then showStatus("Auto Accept: " .. tostring(reason)) end
-    end
-end)
-local function collector()
-    local state = env.RENN_STATS
-    assert(type(state) == "table" and state.alive, "Data akun belum siap. Tunggu atau klik Muat ulang data.")
-    assert(state.localTradePanelVersion == 2 and type(state.GetLocalTradeItems) == "function",
-        "Klik Muat ulang data untuk memperbarui data akun.")
-    assert(state.localOnly, "Collector masih terhubung web. Tutup collector itu, lalu muat ulang melalui panel.")
-    return state
-end
-
-local function running()
-    return ownedContext and ownedCollector and ownedCollector.autoTrade == ownedContext
-end
-
-local function locked()
-    local state = env.RENN_STATS
-    return busy or running() or type(state) == "table" and (state.autoReceive ~= nil or state.pendingTradeAccept ~= nil)
-end
-
-local function action(callback)
-    if locked() then showStatus("Tunggu operasi aktif selesai atau hentikan trade."); return end
-    busy = true
-    task.spawn(function()
-        local ok, message = pcall(callback)
-        busy = false
-        if not ok and not closed then showStatus(message) end
-    end)
-end
-
-local function renderItems()
-    for _, child in ipairs(list:GetChildren()) do
-        if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
-    end
-    local query = searchBox.Text:lower()
-    local count = 0
-    for _, row in ipairs(choices) do
-        local name = tostring(row.name or row.id)
-        if type(row.variant) == "string" and row.variant ~= "" then name = name .. " (" .. row.variant .. ")" end
-        local caption = name .. " / " .. tostring(row.category) .. " / stok " .. tostring(row.qty)
-        if caption:lower():find(query, 1, true) then
-            count = count + 1
-            local button = create("TextButton", list, {
-                Text = caption, Size = UDim2.new(1, -8, 0, 46), TextWrapped = true,
-                LayoutOrder = count, Font = Enum.Font.Gotham, TextSize = 13,
-                TextColor3 = Color3.fromRGB(237, 243, 248), BorderSizePixel = 0,
-                BackgroundColor3 = row.key == selectedKey and Color3.fromRGB(25, 108, 90) or Color3.fromRGB(39, 53, 65),
-            })
-            button.Activated:Connect(function()
-                if locked() then return end
-                selectedKey, selectedName = row.key, name
-                selection.Text = "Pilihan " .. name .. " / stok " .. tostring(row.qty)
-                renderItems()
-            end)
-        end
-    end
-    if count == 0 then
-        local message = #choices > 0 and "Pencarian tidak cocok. Kosongkan kolom pencarian."
-            or "Menunggu inventory. Klik Muat ulang data bila diperlukan."
-        if #choices == 0 and lastInventoryMessage then message = lastInventoryMessage end
-        create("TextLabel", list, {
-            Name = "Empty", Text = message, Size = UDim2.new(1, -12, 0, 90), TextWrapped = true,
-            Font = Enum.Font.Gotham, TextSize = 13, BackgroundTransparency = 1,
-            TextColor3 = Color3.fromRGB(221, 235, 243),
-        })
-    end
-end
-
-local function inventorySignature(state)
-    return table.concat({tostring(state), tostring(state.completedRead), tostring(state.revision),
-        tostring(state.status), tostring(state.catalogPhase), tostring(state.catalogReady),
-        tostring(state.catalogLabelsReady), tostring(state.moduleError), tostring(state.lastError)}, "|")
-end
-
-local function syncItems(state, force)
-    local signature = inventorySignature(state)
-    if not force and signature == lastInventorySignature then return end
-    local rows, info = state.GetLocalTradeItems()
-    if closed or env.RENN_STATS ~= state then return end
-    choices = rows
-    lastInventorySignature = signature
-    lastInventoryMessage = info.message
-    table.sort(choices, function(a, b) return tostring(a.key) < tostring(b.key) end)
-    local selected
-    for _, row in ipairs(choices) do if row.key == selectedKey then selected = row end end
-    if selected then
-        selection.Text = "Pilihan " .. selectedName .. " / stok " .. tostring(selected.qty)
-    else
-        selectedKey, selectedName = nil, nil
-        selection.Text = "Pilih item dari daftar."
-    end
-    renderItems()
-    showStatus(info.message)
-end
-
-local function loadLocalCollector()
-    local current = env.RENN_STATS
-    if type(current) == "table" and current.alive then
-        assert(current.localOnly, "Collector web masih aktif. Tutup collector web sebelum memuat panel lokal.")
-        assert(not current.autoTrade and not current.autoReceive and not current.pendingTradeAccept and (current.tradeOutstanding or 0) == 0,
-            "Tunggu trade collector selesai sebelum memuat ulang.")
-    end
-    showStatus("Memuat data akun...")
-    if type(current) == "table" and current.alive then current.Close() end
-    choices = {}
-    selectedKey, selectedName, lastInventorySignature = nil, nil, nil
-    lastInventoryMessage = "Sedang membaca inventory akun."
-    selection.Text = "Pilih item dari daftar."
-    renderItems()
-    local oldConfig = env.RENNSTATS_CONFIG
-    env.RENNSTATS_CONFIG = {LocalOnly = true}
-    local ok, result = pcall(runBundledCollector)
-    env.RENNSTATS_CONFIG = oldConfig
-    assert(ok, result)
-    local state = collector()
-    state.SetAutoReceive(autoAccept)
-    state.RefreshTradeItems()
-    lastRefreshRequest = os.clock()
-    syncItems(state, true)
-    showStatus("Data akun siap. Pilih item trade.")
-end
-loadButton.Activated:Connect(function() action(loadLocalCollector) end)
-
-refreshButton.Activated:Connect(function()
-    action(function()
-        local state = collector()
-        state.RefreshTradeItems()
-        lastRefreshRequest = os.clock()
-        syncItems(state, true)
-    end)
-end)
-searchBox:GetPropertyChangedSignal("Text"):Connect(renderItems)
-
-startButton.Activated:Connect(function()
-    action(function()
-        local state = collector()
-        assert(not state.autoTrade, "Collector sedang menjalankan trade lain.")
-        assert(selectedKey, "Pilih item terlebih dahulu.")
-        local username = targetBox.Text:match("^%s*@?([%w_]+)%s*$")
-        local target
-        for _, candidate in ipairs(Players:GetPlayers()) do
-            if username and candidate ~= player and candidate.Name:lower() == username:lower() then target = candidate end
-        end
-        assert(target, "Username penerima harus berada di server yang sama.")
-        local amount = tonumber(quantity.Text)
-        assert(amount and amount >= 1 and amount <= 1000 and amount % 1 == 0, "Jumlah unit harus bilangan bulat 1 sampai 1000.")
-        showStatus("Mengirim " .. amount .. " unit " .. selectedName .. " ke " .. target.Name)
-        local accepted, result = state.StartAutoTrade(target.UserId, {{key = selectedKey, quantity = amount}})
-        assert(accepted, result)
-        ownedCollector = state
-        ownedContext = state.autoTrade or state.lastTradeOutcome
-        showStatus(state.tradeMessage)
-    end)
-end)
-
-stopButton.Activated:Connect(function()
-    if running() then
-        ownedCollector.StopAutoTrade("Dihentikan dari panel lokal")
-        showStatus(ownedCollector.tradeMessage)
-    else
-        showStatus("Trade dari panel sudah berhenti.")
-    end
-end)
-close.Activated:Connect(function()
-    if locked() then showStatus("Hentikan trade dan tunggu operasi selesai sebelum menutup panel."); return end
-    gui:Destroy()
-end)
-gui.Destroying:Connect(function()
-    closed = true
-    local state = env.RENN_STATS
-    if type(state) == "table" and state.localOnly and type(state.SetAutoReceive) == "function" then
-        pcall(state.SetAutoReceive, false)
-    end
-    if running() then pcall(ownedCollector.StopAutoTrade, "Panel lokal ditutup") end
-end)
-
-showStatus("Menyiapkan data akun...")
-renderItems()
-action(loadLocalCollector)
-task.spawn(function()
-    while not closed do
-        local state = env.RENN_STATS
-        if type(state) == "table" and state.alive then
-            if state.localTradePanelVersion == 2 and state.localOnly and not locked() then
-                local ok, reason = pcall(function()
-                    if not state.completedRead and not state.busy and not state.discovering
-                        and os.clock() - lastRefreshRequest >= 5 then
-                        lastRefreshRequest = os.clock()
-                        state.RefreshTradeItems()
-                    end
-                    syncItems(state, false)
-                end)
-                if not ok then showStatus("Daftar item gagal dimuat: " .. tostring(reason)) end
-                if closed then return end
-            end
-            local message = tostring(state.tradeMessage or "Siap untuk trade.")
-            if state.receiveMessage then message = message .. "\n" .. state.receiveMessage end
-            if message ~= lastStatus then
-                lastStatus = message
-                showStatus(message)
-            end
-        end
-        task.wait(0.5)
-    end
-end)
+return state
