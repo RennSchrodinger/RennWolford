@@ -1,9 +1,11 @@
+-- RennStats 1.23 | Auto Trade local panel.
+local function runBundledCollector()
 -- RennStats protected startup. No website key is written to diagnostics.
 local bootstrapOK, bootstrapEnv = pcall(function() return type(getgenv) == "function" and getgenv() or _G end)
 if not bootstrapOK or type(bootstrapEnv) ~= "table" then bootstrapEnv = _G end
 local bootstrapConfig = type(bootstrapEnv.RENNSTATS_CONFIG) == "table" and bootstrapEnv.RENNSTATS_CONFIG or {}
 local bootstrapKey = tostring(bootstrapEnv._rennkey or bootstrapConfig.Key or ""):match("^%s*(.-)%s*$") or ""
-local bootstrapStatus = {version = "1.22", phase = "starting", registered = false, startedAt = os.time()}
+local bootstrapStatus = {version = "1.23", phase = "starting", registered = false, startedAt = os.time()}
 bootstrapEnv.RENN_STATS_BOOT = bootstrapStatus
 local function bootstrapRedact(value)
     local text = tostring(value)
@@ -17,7 +19,7 @@ local function bootstrapRedact(value)
     return text
 end
 local function runCollector()
--- RennStats 1.22 | reference inventory workflow and native trade automation.
+-- RennStats 1.23 | progressive inventory delivery and native trade automation.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -2759,8 +2761,12 @@ local Core = (function()
         local function add(value)
             if type(value) == "function" and not seen[value] then seen[value] = true; table.insert(result, value) end
         end
-        for _, context in ipairs({globals or {}, fallback or {}}) do
-            add(context.request); add(context.http_request)
+        globals, fallback = globals or {}, fallback or {}
+        -- Keep the reference executor preference: top-level request/http_request
+        -- precede namespace fallbacks such as syn.request and http.request.
+        add(globals.request); add(globals.http_request)
+        add(fallback.request); add(fallback.http_request)
+        for _, context in ipairs({globals, fallback}) do
             for _, name in ipairs({"syn", "http", "fluxus"}) do
                 local namespace = context[name]
                 if type(namespace) == "table" then add(namespace.request) end
@@ -3328,7 +3334,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.22",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.23",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -5689,7 +5695,9 @@ else
     end
     state.PublishReady = function()
         local snapshot = state.snapshot
-        return (state.catalogReady or state.catalogLabelsReady) and not state.catalogApplying and snapshot ~= nil
+        -- The progressive report validates each published row itself. A failed
+        -- enchant/rarity label module must not hide independently resolved items.
+        return not state.catalogApplying and snapshot ~= nil
             and snapshot.partial == false and snapshot.truncated ~= true
     end
     local function httpError(message, code, revision, reason)
@@ -5902,7 +5910,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.22", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.23", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5921,7 +5929,7 @@ else
         elseif snapshot and lastVersion == nil then phase = "Menyiapkan unggahan inventori"
         elseif snapshot then phase = state.DataReady() and "Siap" or "Memetakan informasi item" end
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.22",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.23",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             lastError = state.lastError, startup = {phase = state.boot.phase, registered = state.boot.registered == true},
             progress = {phase = phase, complete = lastVersion ~= nil and not upload and state.DataReady()}}
@@ -5932,7 +5940,7 @@ else
             or state.WebTradeActive() or os.clock() < (state.tradeFastUntil or 0)
     end
     local function pollControl()
-        if state.controlBusy or os.clock() - lastControl < 1 then return end
+        if state.controlBusy or os.clock() < (state.controlRetryAt or 0) or os.clock() - lastControl < 1 then return end
         state.controlBusy = true
         local ok, reason = pcall(function()
         local pending, incoming = {}, {}
@@ -5955,7 +5963,8 @@ else
         lastControl = os.clock()
         end)
         state.controlBusy = false
-        if not ok then error(reason, 0) end
+        if not ok then state.controlRetryAt = os.clock() + 10; error(reason, 0) end
+        state.controlRetryAt = nil
     end
     local function resetRegistration()
         registered, upload, lastVersion, lastFull, initialComplete = false, nil, nil, 0, false
@@ -5964,6 +5973,16 @@ else
         state.automation.enabled = false
         state.StopAutoTrade("Sesi web kedaluwarsa; pengiriman ditahan")
         state.SetAutoReceive(false)
+    end
+    local function syncControl()
+        local ok, reason = pcall(pollControl)
+        if ok then return end
+        local code = type(reason) == "table" and reason.status or nil
+        -- Authentication and session ownership still stop publication. Optional
+        -- trade/control failures do not invalidate an already completed read.
+        if code == 401 or code == 403 or code == 410
+            or code == 409 and reason.reason == "session_replaced" then error(reason, 0) end
+        state.ReportIssue("web-control", reason)
     end
     state.HandleWebCommand = command
     state.WebReceipts = receipts
@@ -6030,8 +6049,7 @@ else
                     local consumed, reason = pcall(consume, hello)
                     if not consumed then state.ReportIssue("web-controls", reason) end
                 end
-                pollControl()
-                if state.SendStatistics then state.SendStatistics() end
+                syncControl()
                 local progressDue = not initialComplete and (lastVersion == nil or state.revision ~= lastVersion or state.DataReady())
                 local tradeDue = (state.tradeStockRevision or 0) > lastTradeStockRevision
                 local changedDue = supportsDelta and state.revision ~= lastVersion
@@ -6063,7 +6081,7 @@ else
                             total = #chunks, report=report, full=full, complete = inventory.mappingComplete == true, stockRevision = snapshot.tradeStockRevision or 0}
                     end
                     while state.alive and registered and upload and upload.part <= upload.total do
-                        if os.clock() - lastControl >= 5 then pollControl() end
+                        if os.clock() - lastControl >= 5 then syncControl() end
                         local currentUpload = upload
                         local part = upload.part
                         local response = post({action = "upload", uploadId = upload.id, part = part, total = upload.total,
@@ -6089,6 +6107,12 @@ else
                         if upload.full then lastReconcile = os.clock() end
                         initialComplete = initialComplete or upload.complete; upload = nil
                     end
+                end
+                -- Inventory is the first bulk publish. Optional statistics can
+                -- fail or time out without holding the first snapshot behind it.
+                if lastVersion ~= nil and state.SendStatistics then
+                    local sampled, reason = pcall(state.SendStatistics)
+                    if not sampled then state.ReportIssue("statistics", reason) end
                 end
                 failures = 0; state.transport.status = state.DataReady() and "Terhubung" or "Terhubung; inventori sedang dimuat"
                 state.transport.lastSentAt = os.time()
@@ -6180,7 +6204,381 @@ if not succeeded then
         partial.lastError = bootstrapStatus.message
         if type(partial.Close) == "function" then pcall(partial.Close) end
     end
-    if type(warn) == "function" then pcall(warn, "[RennStats 1.22][startup] " .. bootstrapStatus.message) end
+    if type(warn) == "function" then pcall(warn, "[RennStats 1.23][startup] " .. bootstrapStatus.message) end
     return nil
 end
 return result
+
+end
+-- END BUNDLED COLLECTOR
+
+-- Local control panel for the existing RennStats trade engine.
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+assert(player, "Jalankan panel pada klien Roblox.")
+
+local playerGui = player:WaitForChild("PlayerGui")
+local env = type(getgenv) == "function" and getgenv() or _G
+env.RENN_TRADE_REMOTE_REPORT = nil
+env.RENN_TRADE_CLIENT_INSPECTION = nil
+local priorCapture = env.RENN_TRADE_ACCEPT_CAPTURE
+if type(priorCapture) == "table" then
+    priorCapture.listener = nil
+    priorCapture.targets = nil
+end
+local priorAcceptResult = env.RENN_TRADE_ACCEPT_RESULT
+if type(priorAcceptResult) == "table" then priorAcceptResult.pending = nil end
+local priorNativeAccept = env.RENN_TRADE_NATIVE_ACCEPT
+if type(priorNativeAccept) == "table" then priorNativeAccept.pending = nil end
+local previous = playerGui:FindFirstChild("RennStatsLocalTrade")
+if previous then
+    local current = env.RENN_STATS
+    assert(type(current) ~= "table" or not current.autoTrade and not current.autoReceive and not current.pendingTradeAccept
+        and (current.tradeOutstanding or 0) == 0,
+        "Tunggu trade aktif selesai sebelum mengganti panel.")
+    previous:Destroy()
+end
+
+local function create(className, parent, properties)
+    local instance = Instance.new(className)
+    for key, value in pairs(properties) do instance[key] = value end
+    instance.Parent = parent
+    return instance
+end
+
+local gui = create("ScreenGui", playerGui, {
+    Name = "RennStatsLocalTrade", ResetOnSpawn = false, DisplayOrder = -1,
+})
+local panel = create("Frame", gui, {
+    AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 12),
+    Size = UDim2.new(1, -24, 1, -24), BackgroundColor3 = Color3.fromRGB(24, 32, 39),
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+})
+create("UISizeConstraint", panel, {MaxSize = Vector2.new(440, 650)})
+create("UICorner", panel, {CornerRadius = UDim.new(0, 10)})
+
+local function field(className, name, text, y, height)
+    return create(className, panel, {
+        Name = name, Text = text, Position = UDim2.fromOffset(12, y),
+        Size = UDim2.new(1, -24, 0, height), BackgroundColor3 = Color3.fromRGB(42, 58, 70),
+        TextColor3 = Color3.fromRGB(237, 243, 248), Font = Enum.Font.Gotham,
+        TextSize = 13, BorderSizePixel = 0,
+    })
+end
+
+local title = field("TextLabel", "Title", "RennStats", 6, 30)
+title.BackgroundTransparency = 1
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Font = Enum.Font.GothamBold
+title.Size = UDim2.new(1, -174, 0, 30)
+local minimize = field("TextButton", "Minimize", "Ringkas", 6, 28)
+minimize.Position = UDim2.new(1, -152, 0, 6)
+minimize.Size = UDim2.fromOffset(70, 28)
+local close = field("TextButton", "Close", "Tutup", 6, 28)
+close.Position = UDim2.new(1, -76, 0, 6)
+close.Size = UDim2.fromOffset(64, 28)
+local loadButton = field("TextButton", "Load", "Muat ulang data", 44, 32)
+loadButton.Size = UDim2.new(1, -164, 0, 32)
+local autoAcceptButton = field("TextButton", "AutoAccept", "Auto Accept ON", 44, 32)
+autoAcceptButton.Position = UDim2.new(1, -146, 0, 44)
+autoAcceptButton.Size = UDim2.fromOffset(134, 32)
+local targetBox = field("TextBox", "Target", "", 84, 32)
+targetBox.PlaceholderText = "Username penerima di server ini"
+targetBox.ClearTextOnFocus = false
+targetBox.Size = UDim2.new(1, -24, 0, 32)
+local searchBox = field("TextBox", "Search", "", 124, 30)
+searchBox.PlaceholderText = "Cari item, misalnya Runic Enchant Stone"
+searchBox.ClearTextOnFocus = false
+searchBox.Size = UDim2.new(1, -114, 0, 30)
+local refreshButton = field("TextButton", "Refresh", "Muat item", 124, 30)
+refreshButton.Position = UDim2.new(1, -96, 0, 124)
+refreshButton.Size = UDim2.fromOffset(84, 30)
+local list = create("ScrollingFrame", panel, {
+    Name = "Items", Position = UDim2.fromOffset(12, 162), Size = UDim2.new(1, -24, 0.32, 0),
+    BackgroundColor3 = Color3.fromRGB(17, 24, 30), BorderSizePixel = 0,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.fromOffset(0, 0),
+    ScrollBarThickness = 5, ScrollingDirection = Enum.ScrollingDirection.Y,
+})
+create("UIListLayout", list, {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
+local controls = create("Frame", panel, {
+    Position = UDim2.new(0, 12, 0.32, 170), Size = UDim2.new(1, -24, 0, 104),
+    BackgroundTransparency = 1,
+})
+local selection = field("TextLabel", "Selection", "Pilih item dari daftar.", 0, 30)
+selection.Parent = controls
+selection.Position = UDim2.fromOffset(0, 0)
+selection.Size = UDim2.new(1, 0, 0, 30)
+selection.TextWrapped = true
+selection.BackgroundTransparency = 1
+local quantity = field("TextBox", "Quantity", "1", 34, 30)
+quantity.Parent = controls
+quantity.Position = UDim2.fromOffset(0, 34)
+quantity.Size = UDim2.fromOffset(64, 30)
+quantity.ClearTextOnFocus = false
+local quantityLabel = field("TextLabel", "QuantityLabel", "Jumlah unit untuk dikirim", 34, 30)
+quantityLabel.Parent = controls
+quantityLabel.Position = UDim2.fromOffset(72, 34)
+quantityLabel.Size = UDim2.new(1, -72, 0, 30)
+quantityLabel.BackgroundTransparency = 1
+quantityLabel.TextXAlignment = Enum.TextXAlignment.Left
+local startButton = field("TextButton", "Start", "Kirim ke target", 72, 32)
+startButton.Parent = controls
+startButton.Position = UDim2.fromOffset(0, 72)
+startButton.Size = UDim2.new(0.5, -4, 0, 32)
+local stopButton = field("TextButton", "Stop", "Hentikan trade", 72, 32)
+stopButton.Parent = controls
+stopButton.Position = UDim2.new(0.5, 4, 0, 72)
+stopButton.Size = UDim2.new(0.5, -4, 0, 32)
+local output = create("ScrollingFrame", panel, {
+    Position = UDim2.new(0, 12, 0.32, 282), Size = UDim2.new(1, -24, 0.68, -294),
+    BackgroundColor3 = Color3.fromRGB(17, 24, 30), BorderSizePixel = 0,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.fromOffset(0, 0),
+    ScrollBarThickness = 5,
+})
+local statusText = create("TextLabel", output, {
+    Name = "Status", Position = UDim2.fromOffset(6, 6), Size = UDim2.new(1, -18, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+    Text = "", TextWrapped = true, TextColor3 = Color3.fromRGB(221, 235, 243),
+    TextSize = 13, Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+})
+local choices = {}
+local selectedKey, selectedName
+local busy, closed = false, false
+local ownedContext, ownedCollector
+local lastStatus
+local lastInventorySignature, lastInventoryMessage
+local lastRefreshRequest = 0
+local function showStatus(message)
+    statusText.Text = tostring(message)
+end
+
+local expandedSize = panel.Size
+local collapsed = false
+local function collapse(value)
+    collapsed = value
+    for _, child in ipairs(panel:GetChildren()) do
+        if child:IsA("GuiObject") and child ~= title and child ~= minimize and child ~= close then
+            child.Visible = not value
+        end
+    end
+    panel.Size = value and UDim2.fromOffset(300, 42) or expandedSize
+    title.Text = value and "RennStats" or "Auto Trade RennStats"
+    minimize.Text = value and "Buka" or "Ringkas"
+end
+minimize.Activated:Connect(function() collapse(not collapsed) end)
+
+local autoAccept = true
+autoAcceptButton.Activated:Connect(function()
+    autoAccept = not autoAccept
+    autoAcceptButton.Text = autoAccept and "Auto Accept ON" or "Auto Accept OFF"
+    local state = env.RENN_STATS
+    if type(state) == "table" and state.localOnly and type(state.SetAutoReceive) == "function" then
+        local ok, reason = pcall(state.SetAutoReceive, autoAccept)
+        if not ok then showStatus("Auto Accept: " .. tostring(reason)) end
+    end
+end)
+local function collector()
+    local state = env.RENN_STATS
+    assert(type(state) == "table" and state.alive, "Data akun belum siap. Tunggu atau klik Muat ulang data.")
+    assert(state.localTradePanelVersion == 2 and type(state.GetLocalTradeItems) == "function",
+        "Klik Muat ulang data untuk memperbarui data akun.")
+    assert(state.localOnly, "Collector masih terhubung web. Tutup collector itu, lalu muat ulang melalui panel.")
+    return state
+end
+
+local function running()
+    return ownedContext and ownedCollector and ownedCollector.autoTrade == ownedContext
+end
+
+local function locked()
+    local state = env.RENN_STATS
+    return busy or running() or type(state) == "table" and (state.autoReceive ~= nil or state.pendingTradeAccept ~= nil)
+end
+
+local function action(callback)
+    if locked() then showStatus("Tunggu operasi aktif selesai atau hentikan trade."); return end
+    busy = true
+    task.spawn(function()
+        local ok, message = pcall(callback)
+        busy = false
+        if not ok and not closed then showStatus(message) end
+    end)
+end
+
+local function renderItems()
+    for _, child in ipairs(list:GetChildren()) do
+        if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
+    end
+    local query = searchBox.Text:lower()
+    local count = 0
+    for _, row in ipairs(choices) do
+        local name = tostring(row.name or row.id)
+        if type(row.variant) == "string" and row.variant ~= "" then name = name .. " (" .. row.variant .. ")" end
+        local caption = name .. " / " .. tostring(row.category) .. " / stok " .. tostring(row.qty)
+        if caption:lower():find(query, 1, true) then
+            count = count + 1
+            local button = create("TextButton", list, {
+                Text = caption, Size = UDim2.new(1, -8, 0, 46), TextWrapped = true,
+                LayoutOrder = count, Font = Enum.Font.Gotham, TextSize = 13,
+                TextColor3 = Color3.fromRGB(237, 243, 248), BorderSizePixel = 0,
+                BackgroundColor3 = row.key == selectedKey and Color3.fromRGB(25, 108, 90) or Color3.fromRGB(39, 53, 65),
+            })
+            button.Activated:Connect(function()
+                if locked() then return end
+                selectedKey, selectedName = row.key, name
+                selection.Text = "Pilihan " .. name .. " / stok " .. tostring(row.qty)
+                renderItems()
+            end)
+        end
+    end
+    if count == 0 then
+        local message = #choices > 0 and "Pencarian tidak cocok. Kosongkan kolom pencarian."
+            or "Menunggu inventory. Klik Muat ulang data bila diperlukan."
+        if #choices == 0 and lastInventoryMessage then message = lastInventoryMessage end
+        create("TextLabel", list, {
+            Name = "Empty", Text = message, Size = UDim2.new(1, -12, 0, 90), TextWrapped = true,
+            Font = Enum.Font.Gotham, TextSize = 13, BackgroundTransparency = 1,
+            TextColor3 = Color3.fromRGB(221, 235, 243),
+        })
+    end
+end
+
+local function inventorySignature(state)
+    return table.concat({tostring(state), tostring(state.completedRead), tostring(state.revision),
+        tostring(state.status), tostring(state.catalogPhase), tostring(state.catalogReady),
+        tostring(state.catalogLabelsReady), tostring(state.moduleError), tostring(state.lastError)}, "|")
+end
+
+local function syncItems(state, force)
+    local signature = inventorySignature(state)
+    if not force and signature == lastInventorySignature then return end
+    local rows, info = state.GetLocalTradeItems()
+    if closed or env.RENN_STATS ~= state then return end
+    choices = rows
+    lastInventorySignature = signature
+    lastInventoryMessage = info.message
+    table.sort(choices, function(a, b) return tostring(a.key) < tostring(b.key) end)
+    local selected
+    for _, row in ipairs(choices) do if row.key == selectedKey then selected = row end end
+    if selected then
+        selection.Text = "Pilihan " .. selectedName .. " / stok " .. tostring(selected.qty)
+    else
+        selectedKey, selectedName = nil, nil
+        selection.Text = "Pilih item dari daftar."
+    end
+    renderItems()
+    showStatus(info.message)
+end
+
+local function loadLocalCollector()
+    local current = env.RENN_STATS
+    if type(current) == "table" and current.alive then
+        assert(current.localOnly, "Collector web masih aktif. Tutup collector web sebelum memuat panel lokal.")
+        assert(not current.autoTrade and not current.autoReceive and not current.pendingTradeAccept and (current.tradeOutstanding or 0) == 0,
+            "Tunggu trade collector selesai sebelum memuat ulang.")
+    end
+    showStatus("Memuat data akun...")
+    if type(current) == "table" and current.alive then current.Close() end
+    choices = {}
+    selectedKey, selectedName, lastInventorySignature = nil, nil, nil
+    lastInventoryMessage = "Sedang membaca inventory akun."
+    selection.Text = "Pilih item dari daftar."
+    renderItems()
+    local oldConfig = env.RENNSTATS_CONFIG
+    env.RENNSTATS_CONFIG = {LocalOnly = true}
+    local ok, result = pcall(runBundledCollector)
+    env.RENNSTATS_CONFIG = oldConfig
+    assert(ok, result)
+    local state = collector()
+    state.SetAutoReceive(autoAccept)
+    state.RefreshTradeItems()
+    lastRefreshRequest = os.clock()
+    syncItems(state, true)
+    showStatus("Data akun siap. Pilih item trade.")
+end
+loadButton.Activated:Connect(function() action(loadLocalCollector) end)
+
+refreshButton.Activated:Connect(function()
+    action(function()
+        local state = collector()
+        state.RefreshTradeItems()
+        lastRefreshRequest = os.clock()
+        syncItems(state, true)
+    end)
+end)
+searchBox:GetPropertyChangedSignal("Text"):Connect(renderItems)
+
+startButton.Activated:Connect(function()
+    action(function()
+        local state = collector()
+        assert(not state.autoTrade, "Collector sedang menjalankan trade lain.")
+        assert(selectedKey, "Pilih item terlebih dahulu.")
+        local username = targetBox.Text:match("^%s*@?([%w_]+)%s*$")
+        local target
+        for _, candidate in ipairs(Players:GetPlayers()) do
+            if username and candidate ~= player and candidate.Name:lower() == username:lower() then target = candidate end
+        end
+        assert(target, "Username penerima harus berada di server yang sama.")
+        local amount = tonumber(quantity.Text)
+        assert(amount and amount >= 1 and amount <= 1000 and amount % 1 == 0, "Jumlah unit harus bilangan bulat 1 sampai 1000.")
+        showStatus("Mengirim " .. amount .. " unit " .. selectedName .. " ke " .. target.Name)
+        local accepted, result = state.StartAutoTrade(target.UserId, {{key = selectedKey, quantity = amount}})
+        assert(accepted, result)
+        ownedCollector = state
+        ownedContext = state.autoTrade or state.lastTradeOutcome
+        showStatus(state.tradeMessage)
+    end)
+end)
+
+stopButton.Activated:Connect(function()
+    if running() then
+        ownedCollector.StopAutoTrade("Dihentikan dari panel lokal")
+        showStatus(ownedCollector.tradeMessage)
+    else
+        showStatus("Trade dari panel sudah berhenti.")
+    end
+end)
+close.Activated:Connect(function()
+    if locked() then showStatus("Hentikan trade dan tunggu operasi selesai sebelum menutup panel."); return end
+    gui:Destroy()
+end)
+gui.Destroying:Connect(function()
+    closed = true
+    local state = env.RENN_STATS
+    if type(state) == "table" and state.localOnly and type(state.SetAutoReceive) == "function" then
+        pcall(state.SetAutoReceive, false)
+    end
+    if running() then pcall(ownedCollector.StopAutoTrade, "Panel lokal ditutup") end
+end)
+
+showStatus("Menyiapkan data akun...")
+renderItems()
+action(loadLocalCollector)
+task.spawn(function()
+    while not closed do
+        local state = env.RENN_STATS
+        if type(state) == "table" and state.alive then
+            if state.localTradePanelVersion == 2 and state.localOnly and not locked() then
+                local ok, reason = pcall(function()
+                    if not state.completedRead and not state.busy and not state.discovering
+                        and os.clock() - lastRefreshRequest >= 5 then
+                        lastRefreshRequest = os.clock()
+                        state.RefreshTradeItems()
+                    end
+                    syncItems(state, false)
+                end)
+                if not ok then showStatus("Daftar item gagal dimuat: " .. tostring(reason)) end
+                if closed then return end
+            end
+            local message = tostring(state.tradeMessage or "Siap untuk trade.")
+            if state.receiveMessage then message = message .. "\n" .. state.receiveMessage end
+            if message ~= lastStatus then
+                lastStatus = message
+                showStatus(message)
+            end
+        end
+        task.wait(0.5)
+    end
+end)
