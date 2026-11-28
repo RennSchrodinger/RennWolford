@@ -1,4 +1,4 @@
--- RennStats 1.20 | named mutation counts per completed catch period.
+-- RennStats 1.16 | named mutation counts per completed catch period.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -5553,14 +5553,12 @@ return function(getCollector, onChange, onConfirmed)
         end
         local hash = "b186015f02e3c97d09969ad845e21c5eb1396c22fb30822ffe3aa3027a0806ec"
         local descendants = storage:GetDescendants()
-        -- This captured hash is verified for build 6291 only. Other builds resolve
-        -- their action from the live controller instead of being rejected by version.
-        if game.PlaceVersion == 6291 then
-            for _, remote in ipairs(descendants) do
-                if remote:IsA("RemoteFunction") and remote:GetFullName():sub(-#("RF/" .. hash)) == "RF/" .. hash then
-                    self.remote = remote
-                    return remote
-                end
+        -- Reuse the exact endpoint captured from successful UUID/quantity calls
+        -- whenever it exists in this session; the build number is not its identity.
+        for _, remote in ipairs(descendants) do
+            if remote:IsA("RemoteFunction") and remote:GetFullName():sub(-#("RF/" .. hash)) == "RF/" .. hash then
+                self.remote = remote
+                return remote
             end
         end
         -- Net remote hashes may change between sessions. Only resolve action names
@@ -5585,10 +5583,14 @@ return function(getCollector, onChange, onConfirmed)
                 end
             end
         end
-        local name, total
-        total = 0
-        for candidate in pairs(names) do name = candidate; total = total + 1 end
-        if total ~= 1 then return nil, "Fungsi pemakaian potion belum dapat dikenali di sesi ini." end
+        local actions = {}
+        for name in pairs(names) do table.insert(actions, name) end
+        table.sort(actions)
+        if #actions == 0 then
+            -- Net resolves logical action names to this session's hashed instances.
+            -- Looking up an endpoint never invokes it or consumes inventory.
+            actions = {"EquipPotion", "UsePotion", "ConsumePotion", "DrinkPotion"}
+        end
         local packages = storage:FindFirstChild("Packages")
         local module = packages and packages:FindFirstChild("Net")
         if not module then return nil, "Modul pemakaian potion belum dimuat oleh game." end
@@ -5600,17 +5602,27 @@ return function(getCollector, onChange, onConfirmed)
                 table.insert(loaders, 1, runtime.require)
             end
         end
+        local found, count = {}, 0
         for _, loader in ipairs(loaders) do
             local net = bounded(function() return loader(module) end, 4)
             if type(net) == "table" and type(net.RemoteFunction) == "function" then
-                local remote = bounded(function() return net:RemoteFunction(name) end, 4)
-                if typeof(remote) == "Instance" and remote:IsA("RemoteFunction") then
-                    self.remote = remote
-                    return remote
+                for _, name in ipairs(actions) do
+                    local remote = bounded(function() return net:RemoteFunction(name) end, 1)
+                    if typeof(remote) == "Instance" and remote:IsA("RemoteFunction")
+                        and remote.Parent and not found[remote] then
+                        found[remote] = true
+                        count = count + 1
+                    end
                 end
             end
         end
-        return nil, "Fungsi pemakaian potion ditemukan, tetapi belum bisa diakses di sesi ini."
+        if count == 1 then
+            local remote = next(found)
+            self.remote = remote
+            return remote
+        end
+        if count > 1 then return nil, "Ada beberapa fungsi potion berbeda; pemakaian ditahan karena pemetaannya belum pasti." end
+        return nil, "Remote pemakaian potion belum tersedia atau belum dapat dibaca di sesi ini."
     end
     local function tradeBusy(collector)
         return collector.autoTrade or collector.autoReceive or collector.pendingTradeAccept
