@@ -5548,8 +5548,12 @@ return function(getCollector, onChange, onConfirmed)
     end
     function engine:ResolveRemote()
         if self.remote and self.remote.Parent then return self.remote end
-        assert(game.PlaceId == 121864768012064 and game.PlaceVersion == 6291,
-            "Versi game ini belum didukung Auto Potion. Gunakan script yang sesuai dengan versi game.")
+        if game.PlaceId ~= 121864768012064 then
+            return nil, "Auto Potion tidak tersedia di tempat game ini."
+        end
+        if game.PlaceVersion ~= 6291 then
+            return nil, "Auto Potion belum mendukung versi game " .. tostring(game.PlaceVersion) .. " (didukung: 6291)."
+        end
         local hash = "b186015f02e3c97d09969ad845e21c5eb1396c22fb30822ffe3aa3027a0806ec"
         local descendants = storage:GetDescendants()
         for _, remote in ipairs(descendants) do
@@ -5583,22 +5587,29 @@ return function(getCollector, onChange, onConfirmed)
         local name, total
         total = 0
         for candidate in pairs(names) do name = candidate; total = total + 1 end
-        assert(total == 1, "Fungsi pemakaian potion belum tersedia pada sesi ini. Coba muat ulang data.")
+        if total ~= 1 then return nil, "Fungsi pemakaian potion belum dapat dikenali di sesi ini." end
         local packages = storage:FindFirstChild("Packages")
         local module = packages and packages:FindFirstChild("Net")
-        assert(module, "Packages.Net belum tersedia.")
-        local loader = require
+        if not module then return nil, "Modul pemakaian potion belum dimuat oleh game." end
+        local loaders = {require}
         local getRuntime = env.getrenv or getrenv
         if type(getRuntime) == "function" then
             local ok, runtime = pcall(getRuntime)
-            if ok and type(runtime) == "table" and type(runtime.require) == "function" then loader = runtime.require end
+            if ok and type(runtime) == "table" and type(runtime.require) == "function" and runtime.require ~= require then
+                table.insert(loaders, 1, runtime.require)
+            end
         end
-        local net = bounded(function() return loader(module) end, 4)
-        assert(type(net) == "table" and type(net.RemoteFunction) == "function", "Packages.Net belum terbaca.")
-        local remote = bounded(function() return net:RemoteFunction(name) end, 4)
-        assert(typeof(remote) == "Instance" and remote:IsA("RemoteFunction"), "Remote dari source potion tidak ditemukan.")
-        self.remote = remote
-        return remote
+        for _, loader in ipairs(loaders) do
+            local net = bounded(function() return loader(module) end, 4)
+            if type(net) == "table" and type(net.RemoteFunction) == "function" then
+                local remote = bounded(function() return net:RemoteFunction(name) end, 4)
+                if typeof(remote) == "Instance" and remote:IsA("RemoteFunction") then
+                    self.remote = remote
+                    return remote
+                end
+            end
+        end
+        return nil, "Fungsi pemakaian potion ditemukan, tetapi belum bisa diakses di sesi ini."
     end
     local function tradeBusy(collector)
         return collector.autoTrade or collector.autoReceive or collector.pendingTradeAccept
@@ -5612,25 +5623,52 @@ return function(getCollector, onChange, onConfirmed)
         self.message = reason or "Auto Potion dihentikan."
         notify()
     end
-    function engine:Start()
-        assert(self.alive, "Auto Potion sudah ditutup.")
-        assert(not self.enabled, "Auto Potion sudah aktif.")
+    function engine:Start(args)
+        if not self.alive then return false, "Collector Auto Potion sudah ditutup." end
+        if self.enabled then return false, "Auto Potion sudah aktif." end
+        if env.RENN_AUTO_POTION_PENDING then
+            return false, "Pemakaian potion sebelumnya masih menunggu hasil server."
+        end
+        local all, mode, selected = self.all, self.mode, self.selected
+        if args ~= nil then
+            if type(args) ~= "table" or type(args.all) ~= "boolean" or (args.mode ~= "drain" and args.mode ~= "maintain") then
+                return false, "Pilihan Auto Potion atau mode pemakaian tidak valid."
+            end
+            all, mode, selected = args.all, args.mode, {}
+            if not all then
+                local ids = args.potionIds
+                if type(ids) ~= "table" or #ids == 0 or #ids > 200 then return false, "Pilih satu atau beberapa potion." end
+                for _, id in ipairs(ids) do
+                    if not integer(id) then return false, "ID potion tidak valid." end
+                    selected[tostring(id)] = true
+                end
+            end
+        end
         self.startGeneration = (self.startGeneration or 0) + 1
         local generation = self.startGeneration
-        assert(not env.RENN_AUTO_POTION_PENDING, "Pemakaian potion sebelumnya masih menunggu respons/bukti server.")
         local snapshot, reason = self:Read()
-        assert(snapshot, reason)
-        local count = 0
-        for _, row in ipairs(snapshot.rows) do if row.selected and row.stock > 0 then count = count + 1 end end
-        assert(count > 0, "Pilih potion dengan stok yang masih tersedia.")
+        if not snapshot then return false, reason end
+        local function hasStock(data)
+            for _, row in ipairs(data.rows) do
+                if row.stock > 0 and (all or selected[row.key]) then return true end
+            end
+            return false
+        end
+        if not hasStock(snapshot) then return false, "Stok potion yang dipilih sudah tidak tersedia di akun ini." end
         -- Resolve before enabling. No potion is consumed by this lookup.
-        self:ResolveRemote()
-        assert(self.alive and self.startGeneration == generation, "Persiapan Auto Potion dibatalkan.")
+        local remote, resolveReason = self:ResolveRemote()
+        if not self.alive or self.startGeneration ~= generation then return false, "Persiapan Auto Potion dibatalkan." end
+        if not remote then return false, resolveReason end
+        snapshot, reason = self:Read()
+        if not self.alive or self.startGeneration ~= generation then return false, "Persiapan Auto Potion dibatalkan." end
+        if not snapshot then return false, reason end
+        if not hasStock(snapshot) then return false, "Stok potion berubah saat Auto Potion disiapkan." end
+        self.all, self.mode, self.selected = all, mode, selected
         self.enabled, self.succeeded, self.cursor = true, 0, 0
         self.message = self.mode == "drain" and "Mengaktifkan potion dan menghabiskan stok pilihan."
             or "Menjaga buff potion pilihan; pakai satu saat durasi habis."
         notify()
-        return true
+        return true, self.message
     end
     function engine:SetAll(value)
         assert(not self.enabled, "Hentikan Auto Potion sebelum mengganti pilihan.")
@@ -5642,20 +5680,6 @@ return function(getCollector, onChange, onConfirmed)
         assert(mode == "drain" or mode == "maintain", "Mode potion tidak dikenal.")
         self.mode = mode
         notify()
-    end
-    function engine:Configure(args)
-        assert(not self.enabled, "Hentikan Auto Potion sebelum mengganti pilihan.")
-        assert(type(args.all) == "boolean" and (args.mode == "drain" or args.mode == "maintain"), "Pilihan Auto Potion tidak valid.")
-        local selected = {}
-        if not args.all then
-            local ids = args.potionIds
-            assert(type(ids) == "table" and #ids > 0 and #ids <= 200, "Pilih satu atau beberapa potion.")
-            for _, id in ipairs(ids) do
-                assert(integer(id), "ID potion tidak valid.")
-                selected[tostring(id)] = true
-            end
-        end
-        self.all, self.mode, self.selected = args.all, args.mode, selected
     end
     function engine:Select(id)
         assert(not self.enabled, "Hentikan Auto Potion sebelum mengganti pilihan.")
@@ -5980,9 +6004,7 @@ else
             elseif command.action == "pause" then state.paused = args.paused == true; receipt.ok = true; receipt.message = state.paused and "Pembacaan dijeda" or "Pembacaan aktif"; if not state.paused then state.Refresh() end
             elseif command.action == "diagnostics" then receipt.ok = true; receipt.message = state.GetDiagnostics()
             elseif command.action == "potion_start" then
-                state.Potion:Configure(args)
-                state.Potion:Start()
-                receipt.ok = true; receipt.message = state.Potion.message
+                receipt.ok, receipt.message = state.Potion:Start(args)
             elseif command.action == "potion_stop" then
                 state.Potion:Stop("Auto Potion dihentikan dari website.")
                 receipt.ok = true; receipt.message = state.Potion.message
@@ -6022,7 +6044,15 @@ else
                 if receipt.ok then state.Refresh() end
             end
         end)
-        if not ok then receipt.ok = false; receipt.message = tostring(err) end
+        if not ok then
+            receipt.ok = false
+            if command.action == "potion_start" then
+                state.lastError = tostring(err)
+                receipt.message = "Collector mengalami kesalahan saat menyiapkan Auto Potion. Muat ulang collector akun ini."
+            else
+                receipt.message = tostring(err)
+            end
+        end
         receipts[command.id] = receipt
     end
     local function consume(result)
