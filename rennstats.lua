@@ -3,7 +3,7 @@ local bootstrapOK, bootstrapEnv = pcall(function() return type(getgenv) == "func
 if not bootstrapOK or type(bootstrapEnv) ~= "table" then bootstrapEnv = _G end
 local bootstrapConfig = type(bootstrapEnv.RENNSTATS_CONFIG) == "table" and bootstrapEnv.RENNSTATS_CONFIG or {}
 local bootstrapKey = tostring(bootstrapEnv._rennkey or bootstrapConfig.Key or ""):match("^%s*(.-)%s*$") or ""
-local bootstrapStatus = {version = "1.18", phase = "starting", registered = false, startedAt = os.time()}
+local bootstrapStatus = {version = "1.19", phase = "starting", registered = false, startedAt = os.time()}
 bootstrapEnv.RENN_STATS_BOOT = bootstrapStatus
 local function bootstrapRedact(value)
     local text = tostring(value)
@@ -17,7 +17,7 @@ local function bootstrapRedact(value)
     return text
 end
 local function runCollector()
--- RennStats 1.18 | isolated startup, bounded HTTP, and stock-only potion use.
+-- RennStats 1.19 | isolated startup, bounded HTTP, and stock-only potion use.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -3319,7 +3319,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.18",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.19",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -5684,49 +5684,21 @@ return function(getCollector, onChange, onConfirmed)
         table.sort(rows, function(a, b) return a.id < b.id end)
         return {rows = rows, byId = byId, byUUID = byUUID, collector = collector}
     end
-    local function bounded(callback)
-        local done, ok, value = false, false, nil
-        local thread = task.spawn(function() ok, value = pcall(callback); done = true end)
-        local deadline = os.clock() + 3
-        while not done and engine.alive and os.clock() < deadline do task.wait(0.05) end
-        if not done then pcall(task.cancel, thread); return nil end
-        return ok and value or nil
-    end
     function engine:ResolveRemote()
         if self.remote and self.remote.Parent then return self.remote end
         if game.PlaceId ~= 121864768012064 then return nil, "Potion tidak tersedia di tempat game ini." end
         local packages = storage:FindFirstChild("Packages")
-        -- The historical endpoint is only used on the build captured successfully.
-        if game.PlaceVersion == 6291 then
-            local hash = "RF/b186015f02e3c97d09969ad845e21c5eb1396c22fb30822ffe3aa3027a0806ec"
-            local index = packages and packages:FindFirstChild("_Index")
-            local package = index and index:FindFirstChild("sleitnick_net@0.2.0")
-            local folder = package and package:FindFirstChild("net")
-            local remote = folder and folder:FindFirstChild(hash)
-            if remote and remote:IsA("RemoteFunction") then self.remote = remote; return remote end
+        local index = packages and packages:FindFirstChild("_Index")
+        local package = index and index:FindFirstChild("sleitnick_net@0.2.0")
+        local folder = package and package:FindFirstChild("net")
+        -- Only the exact UUID/quantity endpoint from the successful user trace.
+        -- FindFirstChild reads local instances; no module lookup or probe calls.
+        local remote = folder and folder:FindFirstChild("RF/b186015f02e3c97d09969ad845e21c5eb1396c22fb30822ffe3aa3027a0806ec")
+        if typeof(remote) == "Instance" and remote:IsA("RemoteFunction") and remote.Parent then
+            self.remote = remote; return remote
         end
-        local module = packages and packages:FindFirstChild("Net")
-        if not module then return nil, "Modul potion game belum tersedia." end
-        local loaders = {require}
-        local runtime = env.getrenv or getrenv
-        if type(runtime) == "function" then
-            local ok, value = pcall(runtime)
-            if ok and type(value) == "table" and type(value.require) == "function" and value.require ~= require then
-                table.insert(loaders, 1, value.require)
-            end
-        end
-        for _, loader in ipairs(loaders) do
-            local net = bounded(function() return loader(module) end)
-            if type(net) == "table" and type(net.RemoteFunction) == "function" then
-                -- One logical endpoint lookup, never a trial InvokeServer.
-                local remote = bounded(function() return net:RemoteFunction("EquipPotion") end)
-                if typeof(remote) == "Instance" and remote:IsA("RemoteFunction") and remote.Parent then
-                    self.remote = remote; return remote
-                end
-                return nil, "Endpoint EquipPotion belum tersedia pada sesi ini; tidak ada percobaan remote lain."
-            end
-        end
-        return nil, "Modul potion belum dapat dibaca pada executor ini."
+        return nil, "Remote potion yang tercatat berhasil tidak tersedia pada versi " .. tostring(game.PlaceVersion)
+            .. "; pemakaian dihentikan tanpa memanggil remote lain."
     end
     local function busy(collector)
         return collector.autoTrade or collector.autoReceive or collector.pendingTradeAccept
@@ -6180,7 +6152,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.18", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.19", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -6192,7 +6164,7 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.18",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.19",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             lastError = state.lastError, startup = {phase = state.boot.phase, registered = state.boot.registered == true},
             progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
@@ -6200,7 +6172,7 @@ else
     end
     local function registrationMetadata()
         return {username = player.Name, displayName = player.DisplayName, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.18",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.19",
             progress = {phase = "Mendaftarkan akun", complete = false}}
     end
     local lastControlMetadata = -math.huge
@@ -6430,7 +6402,7 @@ if not succeeded then
         partial.lastError = bootstrapStatus.message
         if type(partial.Close) == "function" then pcall(partial.Close) end
     end
-    if type(warn) == "function" then pcall(warn, "[RennStats 1.18][startup] " .. bootstrapStatus.message) end
+    if type(warn) == "function" then pcall(warn, "[RennStats 1.19][startup] " .. bootstrapStatus.message) end
     return nil
 end
 return result
