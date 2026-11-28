@@ -3,7 +3,7 @@ local bootstrapOK, bootstrapEnv = pcall(function() return type(getgenv) == "func
 if not bootstrapOK or type(bootstrapEnv) ~= "table" then bootstrapEnv = _G end
 local bootstrapConfig = type(bootstrapEnv.RENNSTATS_CONFIG) == "table" and bootstrapEnv.RENNSTATS_CONFIG or {}
 local bootstrapKey = tostring(bootstrapEnv._rennkey or bootstrapConfig.Key or ""):match("^%s*(.-)%s*$") or ""
-local bootstrapStatus = {version = "1.21", phase = "starting", registered = false, startedAt = os.time()}
+local bootstrapStatus = {version = "1.22", phase = "starting", registered = false, startedAt = os.time()}
 bootstrapEnv.RENN_STATS_BOOT = bootstrapStatus
 local function bootstrapRedact(value)
     local text = tostring(value)
@@ -17,7 +17,7 @@ local function bootstrapRedact(value)
     return text
 end
 local function runCollector()
--- RennStats 1.21 | isolated startup, bounded HTTP, and native trade automation.
+-- RennStats 1.22 | reference inventory workflow and native trade automation.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -3328,7 +3328,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.21",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.22",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -5029,7 +5029,8 @@ local function definitionWake(delay)
     state.definitionWakeThread = spawnTask(function()
         task.wait(math.max(0, due - os.clock()))
         state.definitionWakeThread = nil; state.definitionWakeAt = nil
-        if state.alive and not state.catalogBuilding and state.ResolveDefinitions then state.ResolveDefinitions() end
+        if state.alive and state.catalogBuilding then definitionWake(0.25)
+        elseif state.alive and state.ResolveDefinitions then state.ResolveDefinitions() end
     end)
 end
 state.QueueDefinitions = function(requests)
@@ -5694,26 +5695,10 @@ else
     local function httpError(message, code, revision, reason)
         return setmetatable({message = bootstrapRedact(message), status = code, revision = revision, reason = reason}, {__tostring = function(value) return value.message end})
     end
-    rawRequest = function(options, timeout)
-        local laneName = options._control == true and "control" or "data"
-        options._control = nil
-        state.httpLanes = state.httpLanes or {control = {}, data = {}}
-        local lane, owner = state.httpLanes[laneName], {}
-        local deadline = os.clock() + (timeout or 15)
-        while state.alive and lane.busy and os.clock() < deadline do task.wait(0.05) end
+    -- Follow the reference script: execute HTTP in the calling worker.
+    rawRequest = function(options)
         if not state.alive then error(httpError("Collector ditutup"), 0) end
-        if lane.busy then
-            error(httpError("Request " .. laneName .. " sebelumnya belum selesai; request baru tidak dikirim"), 0)
-        end
-        lane.busy, lane.owner = true, owner
-        local done, success, response = false, false, nil
-        spawnTask(function()
-            success, response = pcall(requestFn, options)
-            done = true
-            if lane.owner == owner then lane.busy, lane.owner = false, nil end
-        end)
-        while not done and state.alive and os.clock() < deadline do task.wait(0.05) end
-        if not done then error(httpError("HTTP belum merespons dalam batas waktu; request aktif tetap ditunggu"), 0) end
+        local success, response = pcall(requestFn, options)
         if not success then
             if options.Method == "POST" and #drivers > 1 then driverIndex = driverIndex % #drivers + 1; requestFn = drivers[driverIndex] end
             error(httpError("Executor gagal menjalankan HTTP: " .. tostring(response)), 0)
@@ -5725,7 +5710,6 @@ else
         payload.tradeStockRevision = state.tradeStockRevision or 0
         local body = HttpService:JSONEncode(payload)
         local response = rawRequest({Url = url .. "/api.php", Method = "POST", Timeout = timeout or 15,
-            _control = payload.action == "control" or payload.action == "hello" or payload.action == "goodbye" or payload.action == "heartbeat",
             Headers = {["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. key}, Body = body}, timeout)
         local responseBody = type(response) == "string" and response or type(response) == "table" and (response.Body or response.body)
         local code = type(response) == "table" and (response.StatusCode or response.Status or response.status_code) or nil
@@ -5918,7 +5902,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.21", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.22", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5929,24 +5913,28 @@ else
     end
     local function briefMetadata()
         local snapshot = state.snapshot
+        local phase = "Membaca inventori"
+        if upload then
+            phase = upload.part > upload.total and "Menyimpan inventori"
+                or "Mengunggah inventori " .. tostring(upload.part) .. "/" .. tostring(upload.total)
+        elseif snapshot and snapshot.partial ~= false then phase = "Menunggu data inventori lengkap"
+        elseif snapshot and lastVersion == nil then phase = "Menyiapkan unggahan inventori"
+        elseif snapshot then phase = state.DataReady() and "Siap" or "Memetakan informasi item" end
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.21",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.22",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             lastError = state.lastError, startup = {phase = state.boot.phase, registered = state.boot.registered == true},
-            progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
-                complete = state.DataReady()}}
+            progress = {phase = phase, complete = lastVersion ~= nil and not upload and state.DataReady()}}
     end
-    local function registrationMetadata()
-        return {username = player.Name, displayName = player.DisplayName, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.21",
-            progress = {phase = "Mendaftarkan akun", complete = false}}
-    end
-    local lastControlMetadata = -math.huge
+    local lastControlMetadata, lastControl = -math.huge, -math.huge
     local function fastTrade()
         return state.autoTrade ~= nil or state.autoReceive ~= nil or state.pendingTradeAccept ~= nil
             or state.WebTradeActive() or os.clock() < (state.tradeFastUntil or 0)
     end
     local function pollControl()
+        if state.controlBusy or os.clock() - lastControl < 1 then return end
+        state.controlBusy = true
+        local ok, reason = pcall(function()
         local pending, incoming = {}, {}
         for _, value in pairs(receipts) do table.insert(pending, value) end
         for _, value in pairs(state.receiveReports) do table.insert(incoming, value) end
@@ -5964,6 +5952,10 @@ else
             lastControlMetadata = os.clock()
         end
         consume(post(payload))
+        lastControl = os.clock()
+        end)
+        state.controlBusy = false
+        if not ok then error(reason, 0) end
     end
     local function resetRegistration()
         registered, upload, lastVersion, lastFull, initialComplete = false, nil, nil, 0, false
@@ -5991,7 +5983,7 @@ else
     spawnTask(function()
         local nextAt, failed = 0, 0
         while state.alive do
-            if not registered then task.wait(0.1)
+            if not registered or not fastTrade() then task.wait(0.1)
             else
                 while state.alive and os.clock() < nextAt and (not state.controlWake or failed > 0) do task.wait(0.1) end
                 if not state.alive then return end
@@ -6030,7 +6022,7 @@ else
             local ok, err = pcall(function()
                 if not registered then
                     state.boot.phase = "registering"
-                    local hello = post({action = "hello", metadata = registrationMetadata(), clientInstance = clientInstance, clientSequence = clientSequence})
+                    local hello = post({action = "hello", metadata = briefMetadata(), clientInstance = clientInstance, clientSequence = clientSequence})
                     registered = true
                     state.boot.registered, state.boot.phase = true, "registered"
                     supportsDelta = hello.inventoryDelta == 1
@@ -6038,6 +6030,7 @@ else
                     local consumed, reason = pcall(consume, hello)
                     if not consumed then state.ReportIssue("web-controls", reason) end
                 end
+                pollControl()
                 if state.SendStatistics then state.SendStatistics() end
                 local progressDue = not initialComplete and (lastVersion == nil or state.revision ~= lastVersion or state.DataReady())
                 local tradeDue = (state.tradeStockRevision or 0) > lastTradeStockRevision
@@ -6070,6 +6063,7 @@ else
                             total = #chunks, report=report, full=full, complete = inventory.mappingComplete == true, stockRevision = snapshot.tradeStockRevision or 0}
                     end
                     while state.alive and registered and upload and upload.part <= upload.total do
+                        if os.clock() - lastControl >= 5 then pollControl() end
                         local currentUpload = upload
                         local part = upload.part
                         local response = post({action = "upload", uploadId = upload.id, part = part, total = upload.total,
@@ -6143,6 +6137,7 @@ spawnTask(function()
         task.wait(2)
     end
 end)
+-- INVENTORY STARTUP: initial read and recovery follow the baseline ZIP independently.
 spawnTask(function()
     local function attempt(stage, callback)
         local ok, reason = pcall(callback)
@@ -6152,15 +6147,28 @@ spawnTask(function()
     attempt("discovery", discoverClient)
     attempt("inventory", function() refresh(true) end)
     attempt("catalog", buildCatalog)
+end)
+spawnTask(function()
+    local function attempt(stage, callback)
+        local ok, reason = pcall(callback)
+        if not ok then state.ReportIssue(stage, reason) end
+    end
+    local nextDiscover, nextCatalog = os.clock() + 10, os.clock() + 30
     while state.alive do
-        task.wait(state.client and state.catalogLabelsReady and CONFIG.RefreshSeconds or 5)
+        task.wait(CONFIG.RefreshSeconds)
         if not state.alive then return end
         if not playerGui then playerGui = player:FindFirstChildOfClass("PlayerGui"); state.playerGui = playerGui end
-        if not state.client then attempt("discovery", discoverClient) end
-        if not state.catalogLabelsReady or state.catalogError then attempt("catalog", buildCatalog) end
+        if not state.client and os.clock() >= nextDiscover then
+            attempt("discovery", discoverClient); nextDiscover = os.clock() + 10
+        end
+        if os.clock() >= nextCatalog and (not state.catalogLabelsReady or state.catalogError
+            or (state.snapshot and (state.snapshot.unresolved > 0 or state.snapshot.missingIcons > 0))) then
+            attempt("catalog", buildCatalog); nextCatalog = os.clock() + 30
+        end
         if not state.paused then attempt("inventory", refresh) end
     end
 end)
+-- END INVENTORY STARTUP
 return state
 -- END COLLECTOR BODY
 end
@@ -6172,7 +6180,7 @@ if not succeeded then
         partial.lastError = bootstrapStatus.message
         if type(partial.Close) == "function" then pcall(partial.Close) end
     end
-    if type(warn) == "function" then pcall(warn, "[RennStats 1.21][startup] " .. bootstrapStatus.message) end
+    if type(warn) == "function" then pcall(warn, "[RennStats 1.22][startup] " .. bootstrapStatus.message) end
     return nil
 end
 return result
