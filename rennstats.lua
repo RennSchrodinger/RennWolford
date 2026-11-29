@@ -1,4 +1,4 @@
--- RennStats 1.26 | v32 reader/catalog; publish initial inventory before trade initialization.
+-- RennStats 1.28 | bounded definition queues, progressive batches, fast inventory startup.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -238,6 +238,9 @@ local Core = (function()
                 .. "; normalisasi=" .. tostring(state.normalizeMs or 0) .. "; equipment=" .. tostring(state.equipmentMs or 0)
                 .. "; cache stok=" .. tostring(state.bagMs or 0) .. "; JSON=" .. tostring(state.reportEncodeMs or 0),
             "Ukuran laporan terakhir: " .. tostring(state.reportBytes or 0) .. " byte; node capture=" .. tostring(state.captureNodes or 0),
+            "Startup (ms): discovery=" .. tostring(state.discoveryMs or 0) .. "; first snapshot=" .. tostring(state.firstSnapshotMs or 0),
+            "Definition queue: active=" .. tostring(state.definitionActive or 0) .. "; pending=" .. tostring(state.definitionPending or 0)
+                .. "; resolved=" .. tostring(state.definitionResolved or 0) .. "; timeouts=" .. tostring(state.definitionTimeouts or 0),
         }, "\n")
     end
     function M.uuid(value)
@@ -3259,7 +3262,10 @@ local CONFIG = {
     VariantPaths = { { "Mutations" }, { "Variants" }, { "Modules", "Mutations" }, { "Modules", "Variants" },
         { "Shared", "Mutations" } },
     EnchantPaths = {{"Enchantments"}, {"Enchants"}, {"Modules", "Enchantments"}, {"Modules", "Enchants"}},
-    CatalogWorkers = 1, -- One native lookup/module at a time; deterministic merge and 2ms checkpoints.
+    CatalogWorkers = 1, -- Label/fallback modules stay serial; native ID reads have their own bounded queue.
+    DefinitionWorkers = 2, -- Local definition reads only; never inventory/trade RPCs.
+    DefinitionRetrySeconds = 5,
+    PublishSeconds = 1,
     RequireTimeout = 1,
     ReplionRequireTimeout = 5,
     MaxInventoryNodes = 200000,
@@ -3293,8 +3299,9 @@ local state = {
     source = "Menunggu data", category = "Semua", order = "Nama", page = 1, query = "", renderRevision = 0,
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
+    pipelinePhase = "Waiting for game data", startupStarted = os.clock(),
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.26",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.28",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -3698,6 +3705,22 @@ local function bindSource(replion)
         if ok and connection then table.insert(state.sourceConnections, connection) end
     end
 end
+state.FastInventorySource = function()
+    local function valid(replion)
+        if not replion or replion.Destroyed then return false end
+        local inventory, _, data = getInventory(replion)
+        return inventory ~= nil and Core.profileScope(data, player.UserId, replion._channel or "Data",
+            replion.ReplicateTo == "All", CONFIG.ReplionChannels)
+    end
+    if valid(state.replion) then return true end
+    for _, entry in ipairs(state.clients) do
+        for _, channel in ipairs(CONFIG.ReplionChannels) do
+            if valid(Core.clientLookup(entry.client, channel)) then return true end
+        end
+        for replion in pairs(entry.added or {}) do if valid(replion) then return true end end
+    end
+    return false
+end
 local function readSource()
     state.activeReader = nil; state.observedWarning = nil; state.ownerNotes = {}
     state.abilityAdditions = 0
@@ -3825,7 +3848,8 @@ local function readSource()
     end
     return { Tools = tools }, "Backpack + Character (parsial)", true
 end
-local function readEquipment(inventory, equipmentCache)
+local function readEquipment(inventory, equipmentCache, readState)
+    local state = readState or state
     local sources = {}; equipmentCache = equipmentCache or {}
     local catalog = equipmentCache.catalog or state.catalog
     if state.profileData then table.insert(sources, {data = state.profileData, name = "Replion profile"}) end
@@ -3918,6 +3942,79 @@ local function readEquipment(inventory, equipmentCache)
         .. (#fieldLines > 0 and ("\n" .. table.concat(fieldLines, "\n")) or " | Belum tersedia")
         .. "\nField enchant rod aktif:\n" .. table.concat(equipment.rod.enchantFields or {}, "\n")
     end
+end
+local function publicEquipment(equipment)
+    local result = {}
+    for key, slot in pairs(equipment or {}) do
+        result[key] = {name=slot.name,id=slot.id,uuid=slot.uuid,status=slot.status,source=slot.source,
+            enchants=slot.enchants,enchantKnown=slot.enchantKnown,enchant1=slot.enchant1,enchant2=slot.enchant2,
+            enchant1Known=slot.enchant1Known,enchant2Known=slot.enchant2Known}
+        if slot.items then
+            result[key].items = {}
+            for _, item in ipairs(slot.items) do
+                table.insert(result[key].items,{name=item.name,id=item.id,uuid=item.uuid,status=item.status})
+            end
+        end
+    end
+    return result
+end
+-- One enrichment worker, with a latest-read mailbox. It never holds state.busy.
+state.QueueReadExtras = function(read, context)
+    state.pendingReadExtras = {read=read,context=context}
+    if state.extrasBuilding then return end
+    state.extrasBuilding = true
+    spawnTask(function()
+        local ok, reason = pcall(function()
+            local checkpoint = workCheckpoint()
+            while state.alive and state.pendingReadExtras do
+                if not state.localOnly and not state.initialInventoryPublished then task.wait(0.1); continue end
+                local job = state.pendingReadExtras; state.pendingReadExtras = nil
+                local completed, captured = job.read, job.context
+                local owner = {}
+                owner.profileData = captured.profile
+                owner.equipmentProfileData = captured.equipmentProfile and Core.captureGraph(Core.profileProjection(captured.equipmentProfile),CONFIG.MaxInventoryNodes) or nil
+                owner.equipmentObserved = Core.captureGraph(state.equipmentObserved,CONFIG.MaxInventoryNodes)
+                owner.profileId = captured.profileId
+                local cache = {Checkpoint=checkpoint,catalog=completed.catalog,[completed.inventory]=completed.flat,
+                    abilityViews={[completed.inventory]={[captured.profile]=completed.inventory}}}
+                local started = os.clock()
+                readEquipment(completed.inventory,cache,owner)
+                local equipmentMs = (os.clock()-started)*1000
+                local nextBag; started = os.clock()
+                if captured.replaceBag and not completed.flat.truncated then
+                    nextBag = table.clone(state.bag)
+                    nextBag.collections = table.clone(state.bag.collections)
+                    for name, categories in pairs(nextBag.collections) do nextBag.collections[name] = table.clone(categories) end
+                    Core.bagReplace(nextBag,completed.inventory,completed.catalog,"Inventory",completed.flat,checkpoint)
+                    nextBag.pendingComplete = nil
+                end
+                local bagMs = (os.clock()-started)*1000
+                if state.alive and state.completedRead == completed and completed.generation == (state.inputGeneration or 0) then
+                    local previous = completed.snapshot
+                    local snapshot = table.clone(previous); snapshot.equipment = publicEquipment(owner.equipment)
+                    snapshot.playerStats = {}
+                    for _, key in ipairs({"coins","caught","rarestFish"}) do snapshot.playerStats[key] = owner.playerStats[key] end
+                    local changed = not Core.dataEqual(previous.equipment,snapshot.equipment,checkpoint)
+                        or not Core.dataEqual(previous.playerStats,snapshot.playerStats,checkpoint)
+                    if state.completedRead == completed and completed.generation == (state.inputGeneration or 0) then
+                        state.equipment=owner.equipment;state.playerStats=owner.playerStats
+                        state.equipmentMs=equipmentMs;state.bagMs=bagMs
+                        state.equipmentDiagnosticReader=function()
+                            owner.equipmentDiagnosticReader()
+                            state.equipmentDiagnostics=owner.equipmentDiagnostics;state.statsDiagnostics=owner.statsDiagnostics
+                        end
+                        if nextBag then state.bag=nextBag end
+                        if changed then
+                            local nextRead=table.clone(completed);nextRead.snapshot=snapshot
+                            state.completedRead=nextRead;state.snapshot=snapshot;state.revision+=1
+                        end
+                    end
+                end
+            end
+        end)
+        state.extrasBuilding = false
+        if not ok and state.alive then state.equipmentError = tostring(reason) end
+    end)
 end
 state.tradeMessage = "Kontrol trade tersedia melalui website."
 state.TradeChoices = function(completed)
@@ -4699,10 +4796,11 @@ refresh = function(force)
     if not Core.beginRefresh(state, force) then return end
     spawnTask(function()
         local ok, err = pcall(function()
+            state.pipelinePhase = "Reading items"
             local generation, checkpoint = state.inputGeneration or 0, workCheckpoint()
             state.readCache = {Checkpoint = checkpoint}
             local inventory, source, partial, readMetadata = readSource()
-            if not inventory then status(source or "Inventori belum tersedia"); return end
+            if not inventory then state.pipelinePhase = "Waiting for game data"; status(source or "Inventori belum tersedia"); return end
             local capturedTradeStockRevision = state.tradeStockRevision or 0
             local capture, capturedReplion
             if partial == false and state.replion and not state.replion.Destroyed and state.profileData then
@@ -4748,10 +4846,20 @@ refresh = function(force)
             })
             state.normalizeMs = (os.clock() - stageStarted) * 1000; stageStarted = os.clock()
             state.readCache[inventory] = flat
-            readEquipment(inventory, state.readCache); state.renderEquipment()
+            local deferExtras = capture ~= nil
+            if deferExtras then
+                state.playerStats = Core.playerStats(state.profileData or state.equipmentProfileData or {}, player.UserId, false)
+                for _, slot in pairs(state.playerStats) do
+                    if type(slot)=="table" and slot.status=="known" then slot.source="Replion profile / " .. slot.source end
+                end
+                state.equipment = state.equipment or {}
+                state.bag.pendingComplete = true
+            else
+                readEquipment(inventory, state.readCache); state.renderEquipment()
+            end
             state.equipmentMs = (os.clock() - stageStarted) * 1000; stageStarted = os.clock()
             local nextBag
-            if state.readCache.replaceBag and not flat.truncated and (not state.completedRead
+            if not deferExtras and state.readCache.replaceBag and not flat.truncated and (not state.completedRead
                 or state.completedRead.inventory ~= inventory or state.completedRead.catalog ~= readCatalog or state.bag.pendingComplete) then
                 nextBag = table.clone(state.bag)
                 Core.bagReplace(nextBag, inventory, readCatalog, "Inventory", flat, checkpoint)
@@ -4795,15 +4903,7 @@ refresh = function(force)
                     {runId=state.fishingRunId,source=state.replion or source,inventory=capture and inventory or nil,catalog=readCatalog,at=os.time(),caught=snapshot.playerStats.caught and snapshot.playerStats.caught.value,
                         complete=not partial and not flat.truncated and flat.unresolved==0,trading=state.autoTrade~=nil or player:GetAttribute("IsTrading")==true},checkpoint)
             end
-            for key, slot in pairs(state.equipment) do snapshot.equipment[key] = {name = slot.name, id = slot.id, uuid = slot.uuid,
-                status = slot.status, source = slot.source, enchants = slot.enchants, enchantKnown = slot.enchantKnown,
-                enchant1 = slot.enchant1, enchant2 = slot.enchant2, enchant1Known = slot.enchant1Known, enchant2Known = slot.enchant2Known}
-                if slot.items then
-                    snapshot.equipment[key].items = {}
-                    for _, item in ipairs(slot.items) do table.insert(snapshot.equipment[key].items,
-                        {name = item.name, id = item.id, uuid = item.uuid, status = item.status}) end
-                end
-            end
+            snapshot.equipment = publicEquipment(state.equipment)
             local itemCollection = Core.path(inventory, CONFIG.ItemPath)
             snapshot.itemRecords = previousFlat == flat and state.snapshot and state.snapshot.itemRecords or 0
             if previousFlat ~= flat and type(itemCollection) == "table" then
@@ -4815,13 +4915,19 @@ refresh = function(force)
             state.rowSignature = rowsSignature
             local changed = signature ~= state.signature or not previousFlat or not Core.dataEqual(previousFlat.items,flat.items,checkpoint)
                 or not Core.dataEqual(state.snapshot and state.snapshot.fishing,snapshot.fishing,checkpoint)
+                or not Core.dataEqual(state.snapshot and state.snapshot.equipment,snapshot.equipment,checkpoint)
+                or not Core.dataEqual(state.snapshot and state.snapshot.playerStats,snapshot.playerStats,checkpoint)
+                or not state.snapshot or state.snapshot.mappingComplete ~= snapshot.mappingComplete
             state.signature = signature; state.baselineSource = source; state.lastTruncated = snapshot.truncated
             state.baselineCatalog = state.catalog.count
             if changed or state.partial ~= partial then state.revision = state.revision + 1 end
             state.rows = snapshot.rows; state.snapshot = snapshot; state.source = source
+            state.firstSnapshotMs = state.firstSnapshotMs or math.floor((os.clock() - state.startupStarted) * 1000)
+            state.pipelinePhase = snapshot.mappingComplete and "Ready to publish" or "Mapping items"
             if state.QueueDefinitions then state.QueueDefinitions(flat.definitionRequests or {}) end
             state.capturedAt = readMetadata and readMetadata.capturedAt or os.time(); state.partial = partial
             snapshot.capturedAt = state.capturedAt
+            if capture then state.QueueReadExtras(state.completedRead,{profile=capture.profile,equipmentProfile=state.equipmentProfileData,profileId=state.profileId,replaceBag=state.readCache.replaceBag}) end
             state.diagnosticsReader = function()
                 local categoryLines = {}
                 for _, entry in ipairs(snapshot.categories) do
@@ -4915,60 +5021,47 @@ local function updateCatalogView(force)
     state.nextCatalogView = now + 0.5
     state.renderLoading(); state.renderInfo()
 end
--- Included in the collector by the build script, not a second entrypoint.
+-- Definition jobs contain collection/ID only. Ownership always comes from a completed read.
+local function applyCatalog(callback)
+    state.catalogWriters = (state.catalogWriters or 0) + 1
+    state.catalogApplying = true; state.inputGeneration = (state.inputGeneration or 0) + 1
+    local result = table.pack(pcall(callback))
+    state.catalogWriters -= 1; state.catalogApplying = state.catalogWriters > 0
+    state.inputGeneration += 1
+    if not result[1] then error(result[2], 0) end
+    return table.unpack(result, 2, result.n)
+end
+local function mappedRefresh()
+    if not state.alive or state.mappingRefreshQueued then return end
+    state.mappingRefreshQueued = true
+    spawnTask(function()
+        task.wait(0.15); state.mappingRefreshQueued = false
+        if not state.alive then return end
+        if state.busy then state.pendingRefresh = true else refresh() end
+    end)
+end
 local function loadCatalogModules(entries, labels, consume, checkpoint)
-    local workers = math.clamp(math.floor(tonumber(CONFIG.CatalogWorkers) or 1), 1, 4)
-    for first = 1, #entries, workers do
+    for _, entry in ipairs(entries) do
         if not state.alive then return end
-        local jobs = {}
-        for index = first, math.min(#entries, first + workers - 1) do
-            local entry, job = entries[index], {done = false}
-            job.entry = entry
-            job.thread = spawnTask(function()
-                job.ok, job.value = pcall(require, entry.module)
-                job.done = true
-            end)
-            table.insert(jobs, job)
-        end
-        local deadline = os.clock() + CONFIG.RequireTimeout
-        repeat
-            local complete = true
-            for _, job in ipairs(jobs) do if not job.done then complete = false; break end end
-            if complete or not state.alive or os.clock() >= deadline then break end
-            task.wait()
-        until false
-        -- Merge in discovery order, even when requires finish out of order.
-        state.catalogApplying = true
-        state.inputGeneration = (state.inputGeneration or 0) + 1
-        for _, job in ipairs(jobs) do
-            if not job.done then
-                pcall(task.cancel, job.thread); state.tasks[job.thread] = nil
-                job.ok, job.value = false, "Module timeout: " .. job.entry.module.Name
-            end
-            if state.alive then
-                state.catalogModule = job.entry.module:GetFullName()
-                state.catalogModules = state.catalogModules + 1
-                if job.ok and type(job.value) == "table" then consume(job.entry, job.value)
-                else
-                    if labels then state.catalogLabelFailures = state.catalogLabelFailures + 1
-                    else state.catalogFailures = state.catalogFailures + 1 end
-                    state.catalogLastFailure = state.catalogModule .. " | " .. tostring(job.ok and ("Hasil require: " .. type(job.value)) or job.value)
-                end
-                checkpoint()
-            end
-        end
-        state.catalogApplying = false
-        state.inputGeneration = (state.inputGeneration or 0) + 1
+        local ok, value = boundedRequire(entry.module, require, CONFIG.RequireTimeout)
         if not state.alive then return end
-        updateCatalogView()
+        state.catalogModule = entry.module:GetFullName(); state.catalogModules = (state.catalogModules or 0) + 1
+        if ok and type(value) == "table" then
+            applyCatalog(function() consume(entry, value) end)
+            mappedRefresh()
+        else
+            if labels then state.catalogLabelFailures = (state.catalogLabelFailures or 0) + 1
+            else state.catalogFailures = (state.catalogFailures or 0) + 1 end
+            state.catalogLastFailure = state.catalogModule .. " | " .. tostring(ok and type(value) or value)
+        end
+        checkpoint()
     end
 end
--- Definition cache lasts for this execution. Requests never contain quantities/UUIDs.
 state.catalog.definitionScoped = true
 Core.touchCatalog(state.catalog)
 local function definitionWake(delay)
     if not state.alive then return end
-    local due = os.clock() + (delay or 0)
+    local due = os.clock() + math.max(0, delay or 0)
     if state.definitionWakeAt and state.definitionWakeAt <= due then return end
     if state.definitionWakeThread then
         pcall(task.cancel, state.definitionWakeThread); state.tasks[state.definitionWakeThread] = nil
@@ -4976,28 +5069,36 @@ local function definitionWake(delay)
     state.definitionWakeAt = due
     state.definitionWakeThread = spawnTask(function()
         task.wait(math.max(0, due - os.clock()))
-        state.definitionWakeThread = nil; state.definitionWakeAt = nil
-        if state.alive and not state.catalogBuilding and state.ResolveDefinitions then state.ResolveDefinitions() end
+        state.definitionWakeAt = nil; state.definitionWakeThread = nil
+        if not state.alive then return end
+        if state.catalogBuilding then state.definitionWakePending = true
+        elseif state.ResolveDefinitions then state.ResolveDefinitions() end
     end)
 end
 state.QueueDefinitions = function(requests)
     state.definitionRequests = requests
-    local earliest
+    state.definitionWanted = {}
+    local earliest, pending = nil, 0
     for _, request in ipairs(requests) do
+        state.definitionWanted[request.key] = true
         if not Core.definitionReady(state.catalog, request) then
-            local retry = state.definitionRetries and state.definitionRetries[request.key] or 0
-            earliest = math.min(earliest or math.huge, retry)
+            pending += 1
+            if not (state.definitionInFlight and state.definitionInFlight[request.key]) then
+                earliest = math.min(earliest or math.huge, state.definitionRetries and state.definitionRetries[request.key] or 0)
+            end
         end
     end
-    state.catalogReady = state.catalogLabelsReady == true and earliest == nil
-    if earliest and not state.catalogBuilding then definitionWake(math.max(0, earliest - os.clock())) end
+    state.definitionPending = pending
+    state.catalogReady = state.catalogLabelsReady == true and pending == 0
+    if earliest then definitionWake(math.max(0, earliest - os.clock())) end
 end
+
 local function definitionUtility()
     if state.definitionUtility then return state.definitionUtility end
-    if os.clock() < (state.definitionUtilityRetry or 0) then return nil end
-    state.definitionUtilityRetry = os.clock() + 30
     local module = instancePath({"Shared", "ItemUtility"})
     if not module or not module:IsA("ModuleScript") then return nil end
+    if state.definitionUtilityModule == module and os.clock() < (state.definitionUtilityRetry or 0) then return nil end
+    state.definitionUtilityModule = module; state.definitionUtilityRetry = os.clock() + 10
     for _, loader in ipairs(Core.requireLoaders(require, env.getrenv or getrenv)) do
         local ok, value = boundedRequire(module, loader.call, CONFIG.RequireTimeout)
         if ok and type(value) == "table" and type(value.GetItemDataFromItemType) == "function" then
@@ -5007,6 +5108,7 @@ local function definitionUtility()
     end
     return nil
 end
+
 local function definitionCursor(collection, category, checkpoint)
     state.definitionFallback = state.definitionFallback or {}
     local cursor = state.definitionFallback[collection]
@@ -5031,196 +5133,221 @@ local function definitionCursor(collection, category, checkpoint)
     cursor.stack = reversed; state.definitionFallback[collection] = cursor
     return cursor
 end
-local function resolveDefinitionBatch(requests, utility, pending, checkpoint)
-    local workers = math.clamp(math.floor(tonumber(CONFIG.CatalogWorkers) or 1), 1, 4)
-    local function missing(request)
-        local group = pending[request.collection] or {category = request.category, requests = {}}
-        pending[request.collection] = group; table.insert(group.requests, request)
-    end
-    for first = 1, #requests, workers do
-        if not state.alive then return end
-        local jobs = {}
-        for index = first, math.min(#requests, first + workers - 1) do
-            local request, job = requests[index], {done = false}
-            job.request = request; table.insert(jobs, job)
-            if utility then
-                state.definitionLookups += 1
-                job.thread = spawnTask(function()
-                    job.ok, job.value = pcall(utility.GetItemDataFromItemType, request.collection, request.id or request.name)
-                    job.done = true
-                end)
-            else job.done = true end
-        end
-        local deadline = os.clock() + CONFIG.RequireTimeout
-        repeat
-            local complete = true; for _, job in ipairs(jobs) do if not job.done then complete = false; break end end
-            if complete or not state.alive or os.clock() >= deadline then break end
-            task.wait()
-        until false
-        state.catalogApplying = true; state.inputGeneration = (state.inputGeneration or 0) + 1
-        for _, job in ipairs(jobs) do
-            if not job.done then
-                pcall(task.cancel, job.thread); state.tasks[job.thread] = nil
-                job.ok, job.value = false, "Batas waktu lookup ID"
-            end
-            if state.alive then
-                local ready = job.ok and Core.acceptDefinition(state.catalog, job.request, job.value)
-                if ready then state.definitionRetries[job.request.key] = nil
-                else
-                    missing(job.request)
-                    if utility and not job.ok then state.catalogLastFailure = "ID " .. tostring(job.request.id or job.request.name) .. " | " .. tostring(job.value) end
+
+
+state.QueueDefinitionFallback = function(request)
+    state.fallbackPending = state.fallbackPending or {}
+    local group = state.fallbackPending[request.collection] or {category=request.category, requests={}}
+    state.fallbackPending[request.collection] = group; group.requests[request.key] = request
+    if state.catalogFallbackBuilding then return end
+    state.catalogFallbackBuilding = true
+    spawnTask(function()
+        local ok, reason = pcall(function()
+            local checkpoint = workCheckpoint()
+            while state.alive and next(state.fallbackPending) do
+                local budget = 24
+                for collection, current in pairs(state.fallbackPending) do
+                    local function satisfied()
+                        for key, wanted in pairs(current.requests) do
+                            if not state.definitionWanted[key] or Core.definitionReady(state.catalog, wanted) then current.requests[key] = nil end
+                        end
+                        return next(current.requests) == nil
+                    end
+                    if satisfied() then state.fallbackPending[collection] = nil; continue end
+                    local cursor = definitionCursor(collection, current.category, checkpoint)
+                    local visited = 0
+                    while state.alive and budget > 0 and visited < 256 and #cursor.stack > 0 and not satisfied() do
+                        local node = table.remove(cursor.stack); local item = node.item
+                        if not cursor.seen[item] then
+                            cursor.seen[item] = true; visited += 1
+                            local children = item:GetChildren()
+                            for index = #children, 1, -1 do
+                                local child = children[index]
+                                table.insert(cursor.stack, {item=child, category=Core.catalogCategory(child.Name) or node.category})
+                            end
+                            if item:IsA("ModuleScript") then
+                                local cached = state.definitionModules[item]
+                                if not cached or cached.failed and os.clock() >= cached.retryAt then
+                                    budget -= 1
+                                    loadCatalogModules({{module=item}}, false, function(_, value)
+                                        state.definitionModules[item] = {value=value, catalogs={}}
+                                    end, checkpoint)
+                                    cached = state.definitionModules[item]
+                                    if not cached then
+                                        cached = {failed=true, retryAt=os.clock()+60}; state.definitionModules[item] = cached
+                                    end
+                                end
+                                if cached.value and cached.catalogs[collection] ~= cursor.generation then
+                                    applyCatalog(function()
+                                        local report = Core.ingestCatalog(state.catalog, cached.value, item.Name, node.category,
+                                            {Collection=collection=="Items" and "Items" or nil, Checkpoint=checkpoint})
+                                        cached.catalogs[collection] = not report.truncated and cursor.generation or nil
+                                        if report.truncated then state.catalogLastFailure = item:GetFullName() .. " | Truncated definitions" end
+                                    end)
+                                    mappedRefresh()
+                                end
+                            end
+                        end
+                        checkpoint()
+                    end
+                    cursor.finished = #cursor.stack == 0
+                    if satisfied() then state.fallbackPending[collection] = nil
+                    elseif cursor.finished then
+                        state.fallbackPending[collection] = nil
+                    end
                 end
+                state.QueueDefinitions(state.definitionRequests or {})
+                if next(state.fallbackPending) then task.wait(0.5) end
             end
+        end)
+        state.catalogFallbackBuilding = false
+        if not ok and state.alive then state.catalogError = tostring(reason); state.fallbackPending = {} end
+        if state.alive then state.QueueDefinitions(state.definitionRequests or {}); mappedRefresh() end
+    end)
+end
+local function resolveDefinitionBatch(requests, utility, checkpoint)
+    local workers = math.clamp(math.floor(tonumber(CONFIG.DefinitionWorkers) or 2), 1, 4)
+    local nextIndex, remaining, active = 1, #requests, {}
+    local launchNext, finish
+    state.definitionInFlight = state.definitionInFlight or {}
+    state.definitionAttempts = state.definitionAttempts or {}
+    finish = function(job, ok, value)
+        if job.claimed or not state.alive then return end
+        job.claimed = true
+        local request = job.request
+        local accepted, ready = true, false
+        if ok then
+            accepted, ready = pcall(applyCatalog, function() return Core.acceptDefinition(state.catalog, request, value) end)
+            if not accepted then ok = false; value = ready; ready = false end
         end
-        state.catalogApplying = false; state.inputGeneration += 1
+        if ready then
+            state.definitionRetries[request.key] = nil; state.definitionAttempts[request.key] = nil
+            state.definitionResolved = (state.definitionResolved or 0) + 1
+            mappedRefresh()
+        else
+            local attempts = math.min(5, (state.definitionAttempts[request.key] or 0) + 1)
+            state.definitionAttempts[request.key] = attempts
+            state.definitionRetries[request.key] = os.clock() + math.min(60, CONFIG.DefinitionRetrySeconds * 2^(attempts-1))
+            if not ok then state.catalogLastFailure = "ID " .. tostring(request.id or request.name) .. " | " .. tostring(value) end
+            if state.definitionWanted[request.key] then state.QueueDefinitionFallback(request) end
+        end
+        state.definitionInFlight[request.key] = nil; active[job] = nil; remaining -= 1
+        state.definitionActive = math.max(0, (state.definitionActive or 1) - 1)
+        launchNext()
         checkpoint()
     end
+    launchNext = function()
+        while nextIndex <= #requests do
+            local request = requests[nextIndex]; nextIndex += 1
+            if not state.definitionWanted[request.key] or Core.definitionReady(state.catalog, request) then remaining -= 1; continue end
+            if state.definitionInFlight[request.key] then remaining -= 1; continue end
+            local job = {request=request, deadline=os.clock()+CONFIG.RequireTimeout}
+            state.definitionInFlight[request.key] = job; active[job] = true
+            state.definitionActive = (state.definitionActive or 0) + 1
+            job.thread = spawnTask(function()
+                if utility then
+                    state.definitionLookups += 1
+                    local ok, value = pcall(utility.GetItemDataFromItemType, request.collection, request.id or request.name)
+                    finish(job, ok, value)
+                else finish(job, false, "Local ItemUtility unavailable") end
+            end)
+            return
+        end
+    end
+    for _ = 1, math.min(workers, #requests) do launchNext() end
+    while state.alive and remaining > 0 do
+        for job in pairs(active) do
+            if not job.claimed and os.clock() >= job.deadline then
+                pcall(task.cancel, job.thread); state.tasks[job.thread] = nil
+                state.definitionTimeouts = (state.definitionTimeouts or 0) + 1
+                finish(job, false, "Local definition lookup timed out")
+            end
+        end
+        if remaining > 0 then task.wait() end
+    end
 end
-local function scanCatalog()
-    local checkpoint = workCheckpoint()
-    state.definitionRetries = state.definitionRetries or {}
-    state.definitionModules = state.definitionModules or {}
-    state.definitionLookups = state.definitionLookups or 0
-    state.definitionCacheHits = state.definitionCacheHits or 0
-    state.catalogRoots = state.catalogRoots or {}
-    state.definitionLabelModules = state.definitionLabelModules or {}
-    if not state.catalogLabelsReady then
-        -- Small label catalogs are independent of account ownership.
-        for _, config in ipairs({{name = "Rarity", paths = CONFIG.TierPaths, target = state.catalog.tiers},
-            {name = "Mutasi", paths = CONFIG.VariantPaths, target = state.catalog.variants},
-            {name = "Enchant", paths = CONFIG.EnchantPaths, target = state.catalog.enchants}}) do
-            state.catalogPhase = config.name
-            local entries, modules = {}, {}
-            for _, path in ipairs(config.paths) do
-                local root = instancePath(path)
-                if root then
-                    if root:IsA("ModuleScript") then
-                        if not modules[root] and not state.definitionLabelModules[root] then modules[root] = true; table.insert(entries, {module = root}) end
-                    else
-                        for _, module in ipairs(root:GetChildren()) do
+local function startCatalogLabels()
+    if state.catalogLabelsReady or state.catalogLabelBuilding or os.clock() < (state.catalogLabelRetryAt or 0) then return end
+    state.catalogLabelBuilding = true
+    spawnTask(function()
+        state.catalogLabelFailures = 0
+        local ok, reason = pcall(function()
+            local checkpoint = workCheckpoint()
+            state.definitionMutationLabels = state.definitionMutationLabels or {}
+            for _, config in ipairs({{name="Rarity",paths=CONFIG.TierPaths,target=state.catalog.tiers},
+                {name="Mutations",paths=CONFIG.VariantPaths,target=state.catalog.variants},
+                {name="Enchants",paths=CONFIG.EnchantPaths,target=state.catalog.enchants}}) do
+                state.catalogPhase = config.name
+                local entries, modules = {}, {}
+                for _, path in ipairs(config.paths) do
+                    local root = instancePath(path)
+                    if root then
+                        local children = root:IsA("ModuleScript") and {root} or root:GetChildren()
+                        for _, module in ipairs(children) do
                             if module:IsA("ModuleScript") and not modules[module] and not state.definitionLabelModules[module] then
-                                modules[module] = true; table.insert(entries, {module = module, wrap = true})
+                                modules[module] = true; table.insert(entries, {module=module,wrap=module~=root})
                             end
                         end
                     end
+                    checkpoint()
+                end
+                loadCatalogModules(entries, true, function(entry, value)
+                    addLabels(entry.wrap and {[entry.module.Name]=value} or value, config.target)
+                    state.definitionLabelModules[entry.module] = true
+                end, checkpoint)
+                if not state.alive then return end
+            end
+            for id, name in pairs(table.clone(state.catalog.variants)) do
+                if state.definitionMutationLabels[id] ~= name then
+                    applyCatalog(function() Core.addMutation(state.catalog, name, id) end)
+                    state.definitionMutationLabels[id] = name
                 end
                 checkpoint()
             end
-            loadCatalogModules(entries, true, function(entry, value)
-                addLabels(entry.wrap and {[entry.module.Name] = value} or value, config.target)
-                state.definitionLabelModules[entry.module] = true
-            end, checkpoint)
-            if not state.alive then return end
+            state.mutationCount = 0; for _ in pairs(state.catalog.mutationNames) do state.mutationCount += 1 end
+        end)
+        state.catalogLabelBuilding = false
+        state.catalogLabelsReady = ok and state.catalogLabelFailures == 0
+        state.catalogLabelRetryAt = os.clock() + (state.catalogLabelsReady and 0 or 30)
+        if not ok then state.catalogError = tostring(reason) end
+        if state.alive then
+            state.QueueDefinitions(state.definitionRequests or {}); mappedRefresh()
+            if not state.catalogLabelsReady then definitionWake(30) end
         end
-        local labels = table.clone(state.catalog.variants)
-        for id, name in pairs(labels) do Core.addMutation(state.catalog, name, id); checkpoint() end
-        state.mutationCount = 0; for _ in pairs(state.catalog.mutationNames) do state.mutationCount += 1 end
-        -- Retry incomplete labels later without blocking already readable items.
-        state.catalogLabelsReady = state.catalogLabelFailures == 0
-    end
-    if not state.alive then return end
-    state.catalogPhase = "ID milik akun"
-    local requests = state.definitionRequests or {}
-    if #requests == 0 then state.catalogReady = state.catalogLabelsReady; return end
-    local utility = definitionUtility()
-    local pending, lookupRequests, now = {}, {}, os.clock()
+    end)
+end
+local function scanCatalog()
+    local checkpoint = workCheckpoint()
+    state.definitionRetries = state.definitionRetries or {}; state.definitionModules = state.definitionModules or {}
+    state.definitionLookups = state.definitionLookups or 0; state.definitionCacheHits = state.definitionCacheHits or 0
+    state.catalogRoots = state.catalogRoots or {}; state.definitionLabelModules = state.definitionLabelModules or {}
+    startCatalogLabels()
+    local requests, lookups, now = state.definitionRequests or {}, {}, os.clock()
     for _, request in ipairs(requests) do
-        if not state.alive then return end
         if Core.definitionReady(state.catalog, request) then state.definitionCacheHits += 1
-        elseif now >= (state.definitionRetries[request.key] or 0) then
-            table.insert(lookupRequests, request)
+        elseif now >= (state.definitionRetries[request.key] or 0) and not (state.definitionInFlight and state.definitionInFlight[request.key]) then
+            table.insert(lookups, request)
         end
         checkpoint()
     end
-    resolveDefinitionBatch(lookupRequests, utility, pending, checkpoint)
-    if not state.alive then return end
-    -- Flush successful native lookups before attempting any fallback module.
-    refresh(true)
-    local budget = 24
-    for collection, group in pairs(pending) do
-        local cursor = definitionCursor(collection, group.category, checkpoint)
-        local visited = 0
-        local function satisfied()
-            for _, request in ipairs(group.requests) do if not Core.definitionReady(state.catalog, request) then return false end end
-            return true
-        end
-        while state.alive and budget > 0 and visited < 256 and #cursor.stack > 0 and not satisfied() do
-            local node = table.remove(cursor.stack); local item = node.item
-            if not cursor.seen[item] then
-                cursor.seen[item] = true; visited += 1
-                local children = item:GetChildren()
-                for index = #children, 1, -1 do
-                    local child = children[index]
-                    table.insert(cursor.stack, {item = child, category = Core.catalogCategory(child.Name) or node.category})
-                end
-                if item:IsA("ModuleScript") then
-                    local cached = state.definitionModules[item]
-                    if not cached or (cached.failed and os.clock() >= cached.retryAt) then
-                        budget -= 1
-                        local entries = {{module = item, category = node.category, collection = collection}}
-                        loadCatalogModules(entries, false, function(entry, value)
-                            state.definitionModules[item] = {value = value, catalogs = {}}
-                        end, checkpoint)
-                        cached = state.definitionModules[item]
-                        if not cached then
-                            cached = {failed = true, retryAt = os.clock() + 60}; state.definitionModules[item] = cached
-                        end
-                    end
-                    if cached.value and cached.catalogs[collection] ~= cursor.generation then
-                        state.catalogApplying = true; state.inputGeneration = (state.inputGeneration or 0) + 1
-                        local report = Core.ingestCatalog(state.catalog, cached.value, item.Name, node.category,
-                            {Collection = collection == "Items" and "Items" or nil, Checkpoint = checkpoint})
-                        if report.truncated then state.catalogLastFailure = item:GetFullName() .. " | Tabel definisi terpotong" end
-                        cached.catalogs[collection] = not report.truncated and cursor.generation or nil
-                        state.catalogApplying = false; state.inputGeneration += 1
-                    end
-                end
-            end
-            checkpoint()
-        end
-        cursor.finished = #cursor.stack == 0
-        for _, request in ipairs(group.requests) do
-            if Core.definitionReady(state.catalog, request) then state.definitionRetries[request.key] = nil
-            else
-                state.definitionRetries[request.key] = os.clock() + (cursor.finished and 60 or 1)
-            end
-        end
-        if not state.alive then return end
-    end
-    state.catalogReady = state.catalogLabelsReady == true
-    local nextRetry
-    for _, request in ipairs(state.definitionRequests or {}) do
-        if not Core.definitionReady(state.catalog, request) then
-            state.catalogReady = false
-            nextRetry = math.min(nextRetry or math.huge, state.definitionRetries[request.key] or os.clock())
-        end
-    end
-    if nextRetry or not state.catalogLabelsReady then
-        definitionWake(math.max(1, nextRetry and nextRetry - os.clock() or 30))
-    end
+    if #lookups > 0 then resolveDefinitionBatch(lookups, definitionUtility(), checkpoint) end
 end
-
 local function buildCatalog()
     if not state.alive or state.catalogBuilding then return false end
-    state.catalogBuilding = true
-    state.inputGeneration = (state.inputGeneration or 0) + 1
-    state.catalogReady = false; state.catalogStarted = os.clock(); state.catalogFinished = nil
-    state.catalogModules = 0; state.catalogFailures = 0; state.catalogLabelFailures = 0
-    state.catalogError = nil; state.catalogLastFailure = nil
-    local ok, err = pcall(scanCatalog)
-    state.catalogBuilding = false; state.catalogApplying = false
-    state.inputGeneration = (state.inputGeneration or 0) + 1
+    state.catalogBuilding = true; state.definitionWakePending = false
+    state.catalogStarted = state.catalogStarted or os.clock(); state.catalogFinished = nil
+    local ok, reason = pcall(scanCatalog)
+    state.catalogBuilding = false; state.catalogApplying = (state.catalogWriters or 0) > 0
     if not state.alive then return false end
-    state.catalogFinished = os.clock(); state.catalogModule = nil
-    state.catalogPhase = ok and (state.catalogReady and "Selesai" or "ID milik akun") or "Gagal"
-    if not ok then
-        state.catalogReady = false; state.catalogError = tostring(err)
-        state.lastError = tostring(err)
-    end
-    updateCatalogView(true)
-    refresh(true)
+    if not ok then state.catalogError = tostring(reason); state.lastError = tostring(reason) end
+    state.QueueDefinitions(state.definitionRequests or {})
+    state.catalogFinished = os.clock()
+    state.catalogPhase = state.catalogReady and "Ready" or "Mapping item details"
+    updateCatalogView(true); mappedRefresh()
+    return ok
 end
 state.ResolveDefinitions = buildCatalog
+
 local function findReplionModule()
     local packages = ReplicatedStorage:FindFirstChild("Packages")
     if not packages then return nil end
@@ -5317,6 +5444,8 @@ end
 discoverClient = function()
     if state.discovering then return false end
     state.discovering = true; state.discoveryNotes = {}
+    state.pipelinePhase = "Connecting to game data"
+    local discoveryStarted = os.clock()
     status("Membaca snapshot tas dari module game...")
     local modules, seenModules = {}, {}
     local function add(module)
@@ -5359,12 +5488,18 @@ discoverClient = function()
                 end
                 state.client = client; state.modulePath = module:GetFullName(); state.moduleError = nil
                 table.insert(state.discoveryNotes, "OK client: " .. label)
+                if state.FastInventorySource() then
+                    state.discoveryMs = math.floor((os.clock() - discoveryStarted) * 1000)
+                    state.discovering = false; state.discoveryValidated = true
+                    return true
+                end
             else
                 table.insert(state.discoveryNotes, "Gagal client: " .. label .. " | " .. tostring(ok and "Tidak ada API Client" or value))
             end
         end
     end
     state.discovering = false
+    state.discoveryMs = math.floor((os.clock() - discoveryStarted) * 1000)
     if #state.clients == 0 then state.moduleError = "Tidak ada Client Replion yang dapat dibaca; lihat percobaan module di Info." end
     return #state.clients > 0
 end
@@ -5513,9 +5648,10 @@ do
         if job and not job.done and job.phase == "send" then return end
         if job and job.done then cache[job.id] = {done = true} end
         local record = {id = value.id, phase = value.phase, target = value.target, items = value.items,
-            verifyRecipient = value.verifyRecipient == true, lookupDeadline = os.clock() + 60,
+            verifyRecipient = value.verifyRecipient == true, lookupDeadline = os.clock() + 60, probeDeadline = os.clock() + 60,
             report = {id = value.id, sent = {}, uncertain = {}, status = "processing", message = "Memeriksa stok aktual"}}
         job = record; cache[value.id] = record; table.insert(order, value.id)
+        if state.WakeTradeControl then state.WakeTradeControl() end
         if #order > 64 then cache[table.remove(order, 1)] = nil end
         if (value.phase == "probe" or value.phase == "send") and type(value.target) == "string"
             and type(player.Name) == "string" and value.target:lower() == player.Name:lower() then
@@ -5536,6 +5672,7 @@ do
                 record.report.stocks = ok and stocks or nil
                 record.report.message = ok and stocks and "Stok aktual diperiksa" or tostring(ok and reason or stocks)
                 record.done = true
+                if state.WakeTradeControl then state.WakeTradeControl() end
             end)
         elseif value.phase == "send" then record.report.message = "Mencari " .. tostring(value.target) .. " di server"
         else record.done = true; record.report.status = "failed"; record.report.message = "Perintah pengiriman tidak valid" end
@@ -5544,12 +5681,24 @@ do
         if job and job.ctx and not job.done then progress(job, job.ctx, false) end
         return job and not job.acknowledged and job.report or nil
     end
-    state.AcknowledgeTradeTask = function(id) if job and job.done and job.id == id then job.acknowledged = true end end
-    state.WebTradeActive = function() return job ~= nil and not job.done and job.phase == "send" end
+    -- Correlate ACKs with the status actually encoded in that HTTP request.
+    -- A processing response can arrive after the probe/send finishes locally.
+    state.AcknowledgeTradeTask = function(id, submitted)
+        if job and job.done and job.id == id and submitted and submitted.id == id
+            and submitted.status ~= "processing" and submitted.status == job.report.status then job.acknowledged = true end
+    end
+    state.WebTradeActive = function()
+        return job ~= nil and not job.acknowledged and (job.phase == "probe" or job.phase == "send")
+    end
     state.WebTradeStatus = function() return job and job.report.message or nil end
     spawnTask(function()
         local nextLookup = 0
         while state.alive do
+            if job and not job.done and job.phase == "probe" and os.clock() >= job.probeDeadline then
+                job.done = true; job.report.status = "failed"
+                job.report.message = "Pemeriksaan stok melewati batas 60 detik; pengiriman belum dimulai"
+                if state.WakeTradeControl then state.WakeTradeControl() end
+            end
             if job and not job.done and job.phase == "send" then
                 local record = job
                 if not state.localOnly and not state.initialInventoryPublished then
@@ -5580,7 +5729,7 @@ do
                     end
                 end
             end
-            task.wait(job and not job.done and 1 or 10)
+            task.wait(job and not job.done and 0.2 or 1)
         end
     end)
 end
@@ -5636,8 +5785,16 @@ else
     end
     state.PublishReady = function()
         local snapshot = state.snapshot
-        return (state.catalogReady or state.catalogLabelsReady) and not state.catalogApplying and snapshot ~= nil
-            and snapshot.partial == false and snapshot.truncated ~= true
+        if not snapshot or snapshot.partial ~= false or snapshot.truncated == true
+            or not snapshot.isolated and state.catalogApplying then return false end
+        if state.initialInventoryPublished or snapshot.total == 0 then return true end
+        if state.publishCandidate ~= snapshot then
+            state.publishCandidate = snapshot; state.publishCandidateReady = false
+            for _, row in ipairs(snapshot.rows) do
+                if Core.itemReady(row) then state.publishCandidateReady = true; break end
+            end
+        end
+        return state.publishCandidateReady == true
     end
     local function httpError(message, code, revision, reason)
         return setmetatable({message = message, status = code, revision = revision, reason = reason},
@@ -5818,7 +5975,7 @@ else
         end
         receipts[command.id] = receipt
     end
-    local function consume(result)
+    local function consume(result, submittedTrade)
         if state.ApplyStatisticsEpoch then state.ApplyStatisticsEpoch(result.statisticsEpoch) end
         for _, id in ipairs(result.acknowledged or {}) do receipts[id] = nil; acknowledged[id] = true end
         for _, entry in ipairs(result.commands or {}) do command(entry) end
@@ -5826,7 +5983,7 @@ else
             CONFIG.RefreshSeconds = math.clamp(tonumber(result.settings.readSeconds) or 60, 60, 120)
         end
         if result.automation then state.SetAutomation(result.automation) end
-        if result.tradeTaskAck then state.AcknowledgeTradeTask(result.tradeTaskAck) end
+        if result.tradeTaskAck then state.AcknowledgeTradeTask(result.tradeTaskAck, submittedTrade) end
         if result.tradeTask then state.SetTradeTask(result.tradeTask) end
         if result.tradeFast == true then state.tradeFastUntil = os.clock() + 12 end
         for _, channel in ipairs(result.receiveAck or {}) do state.receiveReports[channel] = nil end
@@ -5836,7 +5993,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.26", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.28", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5848,9 +6005,10 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.26",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.28",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
-            progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
+            progress = {phase = state.transport.uploading and "Uploading inventory" or not snapshot and (state.pipelinePhase or "Waiting for game data")
+                or state.DataReady() and "Ready" or not state.catalogLabelsReady and "Updating item labels" or "Mapping items",
                 complete = state.DataReady()}}
     end
     local lastControl = 0
@@ -5867,13 +6025,15 @@ else
             for _, value in pairs(receipts) do table.insert(pending, value) end
             for _, value in pairs(state.receiveReports) do table.insert(incoming, value) end
             local ctx, policy = state.autoTrade, state.automation
+            local tradeReport = state.TradeReport()
+            local submittedTrade = tradeReport and {id = tradeReport.id, status = tradeReport.status}
             consume(post({action = "control", receipts = pending, metadata = briefMetadata(), automationVersion = policy.finishedVersion,
-                tradeReport = state.TradeReport(), receiveReports = incoming, tradeStockRevision = state.tradeStockRevision or 0,
+                tradeReport = tradeReport, receiveReports = incoming, tradeStockRevision = state.tradeStockRevision or 0,
                 control = {paused = state.paused, enabled = policy.enabled or state.WebTradeActive(),
                     status = state.WebTradeActive() and state.WebTradeStatus() or policy.status,
                     target = policy.targets and policy.targets[policy.cursor], version = policy.version,
                     active = ctx ~= nil or state.autoReceive ~= nil, message = state.tradeMessage,
-                    batch = ctx and ctx.batchIndex, finished = ctx and ctx.finished, autoAccept = state.autoReceiveEnabled == true}}))
+                    batch = ctx and ctx.batchIndex, finished = ctx and ctx.finished, autoAccept = state.autoReceiveEnabled == true}}), submittedTrade)
             lastControl = os.clock()
         end)
         state.controlBusy = false
@@ -5883,6 +6043,7 @@ else
         registered, upload, lastVersion, initialComplete = false, nil, nil, false
         previousReport, reportRevision, lastDetailRevision = nil, 0, nil
         state.initialInventoryPublished = false
+        state.transport.uploading = false
         state.automation.enabled = false
         state.StopAutoTrade("Sesi web kedaluwarsa; Auto Trade dihentikan")
         state.SetAutoReceive(false)
@@ -5908,7 +6069,7 @@ else
         local nextAt = 0
         while state.alive do
             task.wait(0.1)
-            if registered and os.clock() >= nextAt and (fastTrade() or os.clock() - lastControl >= 10) then
+            if registered and os.clock() >= nextAt and (state.controlWake or fastTrade() or os.clock() - lastControl >= 10) then
                 state.controlWake = false
                 local ok, reason = pcall(pollControl)
                 nextAt = os.clock() + (ok and 1 or 5)
@@ -5946,9 +6107,10 @@ else
                 end
                 local progressDue = not initialComplete and (lastVersion == nil or state.revision ~= lastVersion or state.DataReady())
                 local tradeDue = (state.tradeStockRevision or 0) > lastTradeStockRevision
-                local changedDue = supportsDelta and state.revision ~= lastVersion
+                local changedDue = state.revision ~= lastVersion
                 local detailDue = state.initialInventoryPublished == true and lastVersion ~= nil and lastDetailRevision ~= state.revision
-                if (upload or state.PublishReady() and (progressDue or tradeDue or changedDue or detailDue or os.clock() - lastFull >= 600)) and (not state.paused or tradeDue) then
+                local batchDue = lastVersion == nil or os.clock() - lastFull >= CONFIG.PublishSeconds
+                if (upload or batchDue and state.PublishReady() and (progressDue or tradeDue or changedDue or detailDue or os.clock() - lastFull >= 600)) and (not state.paused or tradeDue) then
                     if not upload then
                         if state.busy and not (state.snapshot and state.snapshot.isolated) then return end
                         local snapshot, revision, generation = state.snapshot, state.revision, state.inputGeneration or 0
@@ -5982,6 +6144,7 @@ else
                             total = #chunks, report=report, full=full, complete = inventory.mappingComplete == true,
                             baseReady = #inventory.rows > 0 or inventory.sourceTotal == 0,
                             details = includeDetails, stockRevision = snapshot.tradeStockRevision or 0}
+                        state.transport.uploading = true
                     end
                     while state.alive and registered and upload and upload.part <= upload.total do
                         if not registered or not upload then return end
@@ -6007,11 +6170,15 @@ else
                             previousReport = nil; lastVersion = nil; lastDetailRevision = nil
                         end
                         if lastVersion ~= nil then
-                            if upload.baseReady then state.initialInventoryPublished = true end
+                            if upload.baseReady then
+                                state.initialInventoryPublished = true
+                            end
                             if upload.details then lastDetailRevision = upload.version end
                         end
                         if upload.full then lastReconcile = os.clock() end
                         initialComplete = initialComplete or upload.complete; upload = nil
+                        state.transport.uploading = false
+                        state.transport.commits = (state.transport.commits or 0) + 1
                     end
                 end
                 failures = 0; state.transport.status = state.DataReady() and "Terhubung" or "Terhubung; inventori sedang dimuat"
@@ -6038,7 +6205,7 @@ else
                 if code == 410 then resetRegistration() end
                 if code == 401 or code == 403 then state.Close({silent = true}); return end
             end
-            task.wait(not state.initialInventoryPublished and failures == 0 and 0.2 or math.min(60, 10 * 2 ^ failures))
+            task.wait(failures == 0 and 0.1 or math.min(60, 10 * 2 ^ failures))
         end
     end)
 end
@@ -6062,6 +6229,25 @@ spawnTask(function()
     discoverClient()
     refresh(true)
     buildCatalog()
+end)
+-- Startup/recovery probes only check personal client channels. They never call
+-- game remotes or walk/normalize the bag on every retry.
+spawnTask(function()
+    local nextDiscovery, backoff = os.clock() + 2, 1
+    while state.alive do
+        task.wait(backoff)
+        if not state.paused and (not state.snapshot or state.partial or not state.replion) then
+            if state.FastInventorySource() then
+                if not state.busy then refresh() end
+                backoff = 1
+            else
+                if not state.client and not state.discovering and os.clock() >= nextDiscovery then
+                    discoverClient(); nextDiscovery = os.clock() + 10
+                end
+                backoff = math.min(5, backoff + 1)
+            end
+        else backoff = 5 end
+    end
 end)
 spawnTask(function()
     local nextDiscover, nextCatalog = os.clock() + 10, os.clock() + 30
