@@ -1,4 +1,4 @@
--- RennStats 1.30 | original v32 inventory reader; native Auto Trade/Accept, correlated receipts and profile avatar.
+-- RennStats 1.31 | original v32 inventory reader; native Auto Trade/Accept, correlated receipts and profile avatar.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -250,6 +250,58 @@ local Core = (function()
             and c:sub(1, 1) == "4" and d:sub(1, 1):match("[89ab]") then return text end
         return nil
     end
+    function M.playerStartupReady(gameObject, players, world)
+        if not gameObject:IsLoaded() then return nil, "Waiting for game load" end
+        local player = players.LocalPlayer
+        local userId = player and player.UserId
+        if type(userId) ~= "number" or userId <= 0 or userId >= math.huge or userId % 1 ~= 0 then
+            return nil, "Waiting for player ID"
+        end
+        local gui = player:FindFirstChildOfClass("PlayerGui")
+        if not gui or not gui:IsDescendantOf(player) then return nil, "Waiting for PlayerGui" end
+        local character = player.Character
+        if not character or not character.Parent or not character:IsDescendantOf(world) then
+            return nil, "Waiting for character"
+        end
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then return nil, "Waiting for a live character" end
+        local root = character:FindFirstChild("HumanoidRootPart") or humanoid.RootPart
+        if not root or not root:IsDescendantOf(character) then return nil, "Waiting for character root" end
+        return {player=player, userId=userId, playerGui=gui, character=character, root=root}
+    end
+    function M.waitForPlayerReady(readReady, yieldFn, clock, boot, current)
+        local started = boot.startedAt
+        local candidate, stableAt
+        while current() do
+            local now = clock()
+            local elapsed = math.max(0, now - started)
+            boot.elapsedSeconds = math.floor(elapsed)
+            if elapsed < 30 then
+                boot.phase = "waiting"; boot.reason = "Waiting 30 seconds before startup"
+            else
+                local ok, context, reason = pcall(readReady)
+                if ok and context then
+                    if not candidate or candidate.player ~= context.player or candidate.userId ~= context.userId
+                        or candidate.character ~= context.character or candidate.root ~= context.root or candidate.playerGui ~= context.playerGui then
+                        candidate = context; stableAt = now
+                    elseif now - stableAt >= 1 then
+                        boot.phase = "ready"; boot.reason = nil; boot.userId = context.userId; boot.readyAt = now
+                        return context
+                    end
+                    boot.phase = "waiting"; boot.reason = "Waiting for player and character to settle"
+                else
+                    candidate = nil; stableAt = nil
+                    boot.phase = "waiting"
+                    boot.reason = ok and reason or "Waiting for player readiness check"
+                end
+                boot.readinessDelayed = elapsed >= 60
+            end
+            yieldFn(elapsed >= 60 and 1 or 0.5)
+        end
+        boot.phase = "superseded"; boot.reason = "A newer execution replaced this pending startup"
+        return nil
+    end
+
     function M.avatarThumbnail(payload,userId)
         if type(payload)~="table" or type(payload.data)~="table" then return nil end
         for _,row in ipairs(payload.data) do
@@ -3246,23 +3298,42 @@ local CONFIG = {
 }
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
--- Stop any recorder left by a previous execute. A fresh client session is still
--- needed to remove a previously installed executor hook completely.
+-- STARTUP READINESS: capture this invocation's settings before yielding.
+local startupConfig = type(env.RENNSTATS_CONFIG) == "table" and table.clone(env.RENNSTATS_CONFIG) or {}
+local startupKey = env._rennkey
+env._rennkey = nil; env.RENNSTATS_CONFIG = nil
+local boot = {version="1.31", startedAt=os.clock(), phase="waiting"}
+env.RENN_STATS_STARTUP = boot
+local Players = game:GetService("Players")
+local function currentStartup() return env.RENN_STATS_STARTUP == boot end
+local function awaitStartup()
+    return Core.waitForPlayerReady(function() return Core.playerStartupReady(game, Players, workspace) end,
+        task.wait, os.clock, boot, currentStartup)
+end
+local ready = awaitStartup()
+if not ready then return env.RENN_STATS end
+-- Existing readers stay alive until the replacement player has become ready.
 if type(env.RENN_EQUIP_CAPTURE) == "table" then env.RENN_EQUIP_CAPTURE.listener = nil end
 local previous = env.RENN_STATS
 local legacy = env.RENN_INVENTORY
 if type(legacy) == "table" and type(legacy.Close) == "function" then pcall(legacy.Close) end
-local Players = game:GetService("Players")
+if not currentStartup() then return env.RENN_STATS end
+if type(previous) == "table" and type(previous.Close) == "function" then pcall(previous.Close, {replacing = true}) end
+if not currentStartup() then return env.RENN_STATS end
+-- Cleanup may yield; verify a respawn did not replace the previously ready character.
+local checked, verified = pcall(Core.playerStartupReady, game, Players, workspace)
+if not checked or not verified or verified.player ~= ready.player or verified.userId ~= ready.userId or verified.character ~= ready.character
+    or verified.root ~= ready.root or verified.playerGui ~= ready.playerGui then
+    ready = awaitStartup()
+    if not ready then return env.RENN_STATS end
+end
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
-
-local player = Players.LocalPlayer
-while not player do task.wait(); player = Players.LocalPlayer end
-local playerGui = player:WaitForChild("PlayerGui")
+local player, playerGui = ready.player, ready.playerGui
 local reuse = type(previous) == "table" and type(previous.bag) == "table" and previous.bag.userId == player.UserId
     and previous.playerGui == playerGui and type(previous.bag.authoritativeCategories) == "table"
-if type(previous) == "table" and type(previous.Close) == "function" then pcall(previous.Close, {replacing = true}) end
+-- END STARTUP READINESS
 local state = {
     alive = true, paused = false, busy = false, queued = false, catalog = Core.catalog(),
     catalogReady = false, catalogFailures = 0, catalogPhase = "Menunggu discovery client", catalogModules = 0,
@@ -3272,8 +3343,9 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.30",
-    localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.31",
+    localOnly = startupConfig.LocalOnly == true,
+    startup = boot,
     localTradePanelVersion = 2,
 }
 if reuse then
@@ -3380,6 +3452,7 @@ state.Close = function()
     if env.RENN_STATS == state then env.RENN_STATS = nil end
 end
 env.RENN_STATS = state
+boot.phase = "running"
 
 -- Reader and catalog discovery are below the GUI to keep initial loading visible.
 local function describeShape(value)
@@ -5582,15 +5655,13 @@ end
 
 -- Included by tools/build-rennstats.mjs; not a second collector entrypoint.
 if state.localOnly then
-    env._rennkey = nil
-    env.RENNSTATS_CONFIG = nil
+    startupKey = nil
     state.transport = {status = "Panel lokal aktif", sentBytes = 0, failures = 0}
 else
-    local config = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG or {}
+    local config = startupConfig
     local url = tostring(config.Url or "https://rennstats.rennhsg.my.id"):gsub("/+$", "")
-    local key = tostring(env._rennkey or config.Key or "")
-    env._rennkey = nil
-    env.RENNSTATS_CONFIG = nil
+    local key = tostring(startupKey or config.Key or "")
+    startupKey = nil
     local requestFn = env.request or env.http_request or request or http_request
         or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request)
     local session = HttpService:GenerateGUID(false)
@@ -5831,7 +5902,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.30", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.31", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5843,12 +5914,12 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.30",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.31",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
                 complete = state.DataReady()}}
     end
-    local lastControl = 0
+    local lastControl = os.clock()
     local function fastTrade()
         if not state.localOnly and not state.initialInventoryPublished then return false end
         return state.autoTrade ~= nil or state.autoReceive ~= nil or state.pendingTradeAccept ~= nil
