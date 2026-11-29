@@ -1,4 +1,4 @@
--- RennStats 1.31 | original v32 inventory reader; native Auto Trade/Accept, correlated receipts and profile avatar.
+-- RennStats 1.32 | original v32 inventory reader; native Auto Trade/Accept, correlated receipts and profile avatar.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -3302,10 +3302,86 @@ local env = (type(getgenv) == "function" and getgenv()) or _G
 local startupConfig = type(env.RENNSTATS_CONFIG) == "table" and table.clone(env.RENNSTATS_CONFIG) or {}
 local startupKey = env._rennkey
 env._rennkey = nil; env.RENNSTATS_CONFIG = nil
-local boot = {version="1.31", startedAt=os.clock(), phase="waiting"}
+-- Account identity and heartbeat run before character/inventory startup.
+local priorBoot = env.RENN_STATS_STARTUP
+local previous = env.RENN_STATS
+local boot = {version="1.32", startedAt=os.clock(), phase="waiting"}
 env.RENN_STATS_STARTUP = boot
 local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
 local function currentStartup() return env.RENN_STATS_STARTUP == boot end
+local startupWeb = {registered=false, networkRunning=false, commands={}, commandOrder={}, sentBytes=0, failures=0}
+if startupConfig.LocalOnly ~= true then
+    startupWeb.session = HttpService:GenerateGUID(false)
+    startupWeb.networkRunning = true; boot.networkRunning = true
+    task.spawn(function()
+        local ok, failure = pcall(function()
+            -- Let an older in-flight registration finish before a newer hello.
+            while priorBoot and priorBoot.networkRunning do task.wait(0.1) end
+            if not currentStartup() then return end
+            local url = tostring(startupConfig.Url or "https://rennstats.rennhsg.my.id"):gsub("/+$", "")
+            local key = tostring(startupKey or startupConfig.Key or "")
+            local requestFn = env.request or env.http_request or request or http_request
+                or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request)
+            if not url:match("^https://[^/]+") or key == "" or type(requestFn) ~= "function" then return end
+            local nextAt = 0
+            while currentStartup() and not startupWeb.handoff and not startupWeb.fatal do
+                local account = Players.LocalPlayer
+                local id = account and account.UserId
+                local name = account and account.Name
+                local identityReady = type(id) == "number" and id > 0 and id < math.huge and id % 1 == 0
+                    and type(name) == "string" and #name >= 3 and #name <= 20 and name:match("^[%w_]+$")
+                if identityReady and os.clock() >= nextAt then
+                    if not boot.previousClosed and type(previous) == "table" and type(previous.Close) == "function" then
+                        pcall(previous.Close, {replacing=true}); boot.previousClosed = true
+                    end
+                    if not currentStartup() or startupWeb.handoff then break end
+                    if startupWeb.userId and startupWeb.userId ~= id then
+                        startupWeb.registered = false; startupWeb.session = HttpService:GenerateGUID(false)
+                        startupWeb.commands = {}; startupWeb.commandOrder = {}; startupWeb.result = nil
+                    end
+                    startupWeb.userId = id
+                    local action = startupWeb.registered and "heartbeat" or "hello"
+                    local metadata = {username=name, displayName=account.DisplayName, placeId=game.PlaceId,
+                        gameId=game.GameId, jobId=game.JobId, version="rennstats/1.32",
+                        progress={phase="Waiting for character", complete=false}}
+                    local body = HttpService:JSONEncode({action=action, userId=id, session=startupWeb.session,
+                        tradeStockRevision=0, metadata=metadata})
+                    local success, response = pcall(requestFn, {Url=url.."/api.php", Method="POST", Timeout=8,
+                        Headers={["Content-Type"]="application/json", Authorization="Bearer "..key}, Body=body})
+                    local code = success and type(response) == "table" and tonumber(response.StatusCode or response.Status or response.status_code)
+                    local decoded, result = false, nil
+                    if success and type(response) == "table" then
+                        decoded, result = pcall(HttpService.JSONDecode, HttpService, response.Body or response.body or "")
+                    end
+                    if code == 200 and decoded and type(result) == "table" and result.ok == true then
+                        startupWeb.registered = true; startupWeb.result = result; startupWeb.error = nil
+                        startupWeb.sentBytes += #body; startupWeb.failures = 0
+                        startupWeb.lastSentAt = os.clock(); boot.accountRegistered = true
+                        boot.accountUserId = id; boot.accountRegisteredAt = boot.accountRegisteredAt or os.clock()
+                        for _, command in ipairs(result.commands or {}) do
+                            if type(command) == "table" and type(command.id) == "string" then
+                                if not startupWeb.commands[command.id] then table.insert(startupWeb.commandOrder, command.id) end
+                                startupWeb.commands[command.id] = command
+                            end
+                        end
+                        nextAt = os.clock() + 10
+                    else
+                        startupWeb.failures += 1
+                        startupWeb.error = "Account connection: HTTP " .. tostring(code or "unavailable")
+                        if code == 410 then startupWeb.registered = false end
+                        startupWeb.fatal = code == 401 or code == 403 or code == 409
+                        nextAt = os.clock() + math.min(30, 5 * 2 ^ math.min(startupWeb.failures - 1, 3))
+                    end
+                end
+                task.wait(0.5)
+            end
+        end)
+        if not ok then startupWeb.error = "Account connection is waiting" end
+        startupWeb.networkRunning = false; boot.networkRunning = false
+    end)
+    boot.networkRunning = startupWeb.networkRunning
+end
 local function awaitStartup()
     return Core.waitForPlayerReady(function() return Core.playerStartupReady(game, Players, workspace) end,
         task.wait, os.clock, boot, currentStartup)
@@ -3314,11 +3390,10 @@ local ready = awaitStartup()
 if not ready then return env.RENN_STATS end
 -- Existing readers stay alive until the replacement player has become ready.
 if type(env.RENN_EQUIP_CAPTURE) == "table" then env.RENN_EQUIP_CAPTURE.listener = nil end
-local previous = env.RENN_STATS
 local legacy = env.RENN_INVENTORY
 if type(legacy) == "table" and type(legacy.Close) == "function" then pcall(legacy.Close) end
 if not currentStartup() then return env.RENN_STATS end
-if type(previous) == "table" and type(previous.Close) == "function" then pcall(previous.Close, {replacing = true}) end
+if not boot.previousClosed and type(previous) == "table" and type(previous.Close) == "function" then pcall(previous.Close, {replacing = true}); boot.previousClosed = true end
 if not currentStartup() then return env.RENN_STATS end
 -- Cleanup may yield; verify a respawn did not replace the previously ready character.
 local checked, verified = pcall(Core.playerStartupReady, game, Players, workspace)
@@ -3328,7 +3403,7 @@ if not checked or not verified or verified.player ~= ready.player or verified.us
     if not ready then return env.RENN_STATS end
 end
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local HttpService = game:GetService("HttpService")
+startupWeb.handoff = true
 local UserInputService = game:GetService("UserInputService")
 local player, playerGui = ready.player, ready.playerGui
 local reuse = type(previous) == "table" and type(previous.bag) == "table" and previous.bag.userId == player.UserId
@@ -3343,7 +3418,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.31",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.32",
     localOnly = startupConfig.LocalOnly == true,
     startup = boot,
     localTradePanelVersion = 2,
@@ -5664,7 +5739,7 @@ else
     startupKey = nil
     local requestFn = env.request or env.http_request or request or http_request
         or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request)
-    local session = HttpService:GenerateGUID(false)
+    local session = startupWeb.userId == player.UserId and startupWeb.session or HttpService:GenerateGUID(false)
     state.fishingRunId=session
     local upload, registered, lastVersion, lastFull, failures, initialComplete = nil, false, nil, 0, 0, false
     local lastTradeStockRevision = 0
@@ -5902,7 +5977,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.31", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.32", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5914,7 +5989,7 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.31",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.32",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
                 complete = state.DataReady()}}
@@ -6004,6 +6079,22 @@ else
             state.transport.status = "Atur URL HTTPS dan Key dari website; executor memerlukan request/http_request"
             return
         end
+        -- Adopt the early account connection without issuing another hello.
+        -- Inventory reading can proceed while its last HTTP request finishes.
+        while startupWeb.networkRunning and state.alive do task.wait(0.05) end
+        if not state.alive then return end
+        if startupWeb.fatal then state.transport.status = startupWeb.error; return end
+        if startupWeb.registered and startupWeb.userId == player.UserId then
+            registered = true
+            supportsDelta = startupWeb.result and startupWeb.result.inventoryDelta == 1
+            local pending = table.clone(startupWeb.result or {})
+            pending.commands = {}
+            for _, id in ipairs(startupWeb.commandOrder) do table.insert(pending.commands, startupWeb.commands[id]) end
+            state.transport.sentBytes += startupWeb.sentBytes
+            lastControl = startupWeb.lastSentAt or os.clock()
+            consume(pending)
+        end
+        startupWeb.commands = {}; startupWeb.commandOrder = {}; startupWeb.result = nil
         while state.alive do
             local ok, err = pcall(function()
                 if not registered then
