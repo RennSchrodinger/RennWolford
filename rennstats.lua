@@ -1,4 +1,4 @@
--- RennStats 1.28 | bounded definition queues, progressive batches, fast inventory startup.
+-- RennStats 1.29 | progressive inventory with bounded source recovery.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -3301,7 +3301,7 @@ local state = {
     cacheReaderProbes = {},
     pipelinePhase = "Waiting for game data", startupStarted = os.clock(),
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.28",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.29",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -3373,6 +3373,11 @@ state.GetDiagnostics = function()
     if state.equipmentDiagnosticReader then state.equipmentDiagnosticReader() end
     if state.diagnosticsReader then state.diagnostics = state.diagnosticsReader() end
     return (state.diagnostics or "Menunggu penemuan data") .. (state.lastError and ("\nLast error: " .. state.lastError) or "")
+        .. "\nSource clients: " .. tostring(#state.clients) .. "; recovery probes: " .. tostring(state.sourceProbeCount or 0)
+        .. "\nSource module error: " .. tostring(state.moduleError or "None")
+        .. "\nInventory read error: " .. tostring(state.inventoryReadError or "None")
+        .. "\nObserver error: " .. tostring(state.observerError or "None")
+        .. "\n" .. table.concat(state.discoveryNotes or {}, "\n")
         .. "\n" .. Core.catalogDiagnostics(state, os.clock())
 end
 
@@ -3720,6 +3725,20 @@ state.FastInventorySource = function()
         for replion in pairs(entry.added or {}) do if valid(replion) then return true end end
     end
     return false
+end
+state.InventoryProgress = function()
+    if state.transport and state.transport.uploading then return "Uploading inventory" end
+    if state.inventoryReadError then return "Inventory read failed" end
+    local snapshot = state.snapshot
+    if not snapshot or snapshot.partial ~= false or snapshot.truncated then
+        if os.clock() - state.startupStarted >= 15 then
+            return #state.clients == 0 and "Game module unavailable" or "Account inventory unavailable"
+        end
+        if state.discovering then return "Connecting to game data" end
+        return #state.clients == 0 and "Waiting for game module" or "Waiting for account inventory"
+    end
+    if state.DataReady and state.DataReady() then return "Ready" end
+    return not state.catalogLabelsReady and "Updating item labels" or "Mapping items"
 end
 local function readSource()
     state.activeReader = nil; state.observedWarning = nil; state.ownerNotes = {}
@@ -4922,6 +4941,7 @@ refresh = function(force)
             state.baselineCatalog = state.catalog.count
             if changed or state.partial ~= partial then state.revision = state.revision + 1 end
             state.rows = snapshot.rows; state.snapshot = snapshot; state.source = source
+            state.inventoryReadError = nil
             state.firstSnapshotMs = state.firstSnapshotMs or math.floor((os.clock() - state.startupStarted) * 1000)
             state.pipelinePhase = snapshot.mappingComplete and "Ready to publish" or "Mapping items"
             if state.QueueDefinitions then state.QueueDefinitions(flat.definitionRequests or {}) end
@@ -4993,6 +5013,7 @@ refresh = function(force)
             status("Baca gagal; snapshot dipertahankan. Klik Info.")
             -- Keep one current error, without accumulating diagnostic history.
             state.lastError = tostring(err)
+            state.inventoryReadError = tostring(err)
         end
         state.renderLoading(); state.renderInfo()
         state.readCache = nil
@@ -5444,6 +5465,8 @@ end
 discoverClient = function()
     if state.discovering then return false end
     state.discovering = true; state.discoveryNotes = {}
+    state.discoveryValidated = false
+    local ok, result = pcall(function()
     state.pipelinePhase = "Connecting to game data"
     local discoveryStarted = os.clock()
     status("Membaca snapshot tas dari module game...")
@@ -5502,6 +5525,10 @@ discoverClient = function()
     state.discoveryMs = math.floor((os.clock() - discoveryStarted) * 1000)
     if #state.clients == 0 then state.moduleError = "Tidak ada Client Replion yang dapat dibaca; lihat percobaan module di Info." end
     return #state.clients > 0
+    end)
+    state.discovering = false
+    if not ok then state.moduleError = tostring(result); state.lastError = tostring(result); return false end
+    return result
 end
 
 -- In-memory controls and exports. No GUI, clipboard, local log file, or hook.
@@ -5993,7 +6020,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.28", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.29", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -6005,10 +6032,9 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.28",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.29",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
-            progress = {phase = state.transport.uploading and "Uploading inventory" or not snapshot and (state.pipelinePhase or "Waiting for game data")
-                or state.DataReady() and "Ready" or not state.catalogLabelsReady and "Updating item labels" or "Mapping items",
+            progress = {phase = state.InventoryProgress(),
                 complete = state.DataReady()}}
     end
     local lastControl = 0
@@ -6225,24 +6251,37 @@ spawnTask(function()
 end)
 -- INVENTORY STARTUP: v32 account/inventory workflow.
 spawnTask(function()
-    startInventoryObserver()
+    local observerOK, observerError = pcall(startInventoryObserver)
+    if not observerOK then state.observerError = tostring(observerError) end
     discoverClient()
     refresh(true)
     buildCatalog()
 end)
--- Startup/recovery probes only check personal client channels. They never call
--- game remotes or walk/normalize the bag on every retry.
+-- Cheap channel checks run first. A throttled v32 compatibility read also sees
+-- late cache-only sources and newly available Client modules. No game RPCs.
+-- Startup/recovery probes remain independent of definition mapping and HTTP.
 spawnTask(function()
-    local nextDiscovery, backoff = os.clock() + 2, 1
+    local nextDiscovery, nextProbe, backoff = os.clock() + 2, os.clock() + 2, 1
     while state.alive do
         task.wait(backoff)
-        if not state.paused and (not state.snapshot or state.partial or not state.replion) then
-            if state.FastInventorySource() then
+        if not state.paused and (not state.snapshot or state.partial or not state.replion or state.replion.Destroyed) then
+            local checked, available = pcall(state.FastInventorySource)
+            if checked and available then
                 if not state.busy then refresh() end
                 backoff = 1
             else
-                if not state.client and not state.discovering and os.clock() >= nextDiscovery then
-                    discoverClient(); nextDiscovery = os.clock() + 10
+                if not checked then state.moduleError = tostring(available) end
+                if not state.discovering and os.clock() >= nextDiscovery then
+                    nextDiscovery = os.clock() + 10
+                    spawnTask(function()
+                        local found = discoverClient()
+                        if found and state.discoveryValidated and state.alive and not state.paused and not state.busy then refresh() end
+                    end)
+                end
+                if not state.busy and os.clock() >= nextProbe then
+                    nextProbe = os.clock() + 10
+                    state.sourceProbeCount = (state.sourceProbeCount or 0) + 1
+                    refresh()
                 end
                 backoff = math.min(5, backoff + 1)
             end
