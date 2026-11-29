@@ -1,4 +1,4 @@
--- RennStats 1.25 | v32 inventory/account workflow with current native trade.
+-- RennStats 1.26 | v32 reader/catalog; publish initial inventory before trade initialization.
 -- Backup: lua/backups/renn-inventory-before-rennstats-20261004.lua
 -- Set getgenv()._rennkey before executing. API: https://rennstats.rennhsg.my.id.
 local Core = (function()
@@ -1184,11 +1184,6 @@ local Core = (function()
             if weight and weight == weight and weight >= 0 and weight < math.huge then
                 row.minWeight = math.min(row.minWeight or weight, weight)
                 row.maxWeight = math.max(row.maxWeight or weight, weight)
-                if options.CollectRecords then
-                    local weightKey = string.format("%.17g", weight)
-                    row.weightCounts = row.weightCounts or {}
-                    row.weightCounts[weightKey] = (row.weightCounts[weightKey] or 0) + qty
-                end
             end
             if uid then table.insert(row.instances, tostring(uid)) end
             if result.items then
@@ -1273,7 +1268,6 @@ local Core = (function()
             local target = groups[row.key]
             if not target then
                 target = table.clone(row); target.instances = table.clone(row.instances); target.paths = {path}
-                if row.weightCounts then target.weightCounts = table.clone(row.weightCounts) end
                 groups[row.key] = target; table.insert(result.rows, target)
             else
                 target.qty += row.qty; target.records += row.records
@@ -1281,12 +1275,6 @@ local Core = (function()
                 if target.icon == "" then target.icon = row.icon end
                 if row.minWeight then target.minWeight = math.min(target.minWeight or row.minWeight, row.minWeight) end
                 if row.maxWeight then target.maxWeight = math.max(target.maxWeight or row.maxWeight, row.maxWeight) end
-                if row.weightCounts then
-                    target.weightCounts = target.weightCounts or {}
-                    for weight, quantity in pairs(row.weightCounts) do
-                        target.weightCounts[weight] = (target.weightCounts[weight] or 0) + quantity
-                    end
-                end
                 if rowUUID then table.insert(target.instances, rowUUID) end
                 if #target.paths < 5 then table.insert(target.paths, path) end
             end
@@ -1351,6 +1339,28 @@ local Core = (function()
         end
         return result
     end
+    -- Detail data is derived from the already completed read after the first
+    -- publish. It never expands normalization or duplicates weights in choices.
+    function M.publishWeightDetails(inventory, items, checkpoint)
+        local counts = {}
+        for _, record in ipairs(items or {}) do
+            if checkpoint then checkpoint() end
+            local weight = tonumber(record.Weight)
+            if weight and weight == weight and weight >= 0 and weight < math.huge then
+                local values = counts[record.GroupKey] or {}; counts[record.GroupKey] = values
+                local key = string.format("%.17g", weight)
+                values[key] = (values[key] or 0) + record.Quantity
+            end
+        end
+        local result = table.clone(inventory); result.rows = {}
+        for _, row in ipairs(inventory.rows) do
+            if checkpoint then checkpoint() end
+            local copy = table.clone(row); copy.weightCounts = counts[row.key]
+            table.insert(result.rows, copy)
+        end
+        return result
+    end
+
     function M.diff(before, after)
         local changes, old, current = {}, {}, {}
         for _, row in ipairs(before or {}) do old[row.key] = row end
@@ -3284,7 +3294,7 @@ local state = {
     observed = Core.eventStore(), equipmentObserved = Core.equipmentEvents(), remoteCount = 0, partial = true,
     cacheReaderProbes = {},
     bag = Core.bagLedger(player.UserId),
-    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.25",
+    playerGui = playerGui, revision = 0, statsRevision = 0, collectorVersion = "1.26",
     localOnly = type(env.RENNSTATS_CONFIG) == "table" and env.RENNSTATS_CONFIG.LocalOnly == true,
     localTradePanelVersion = 2,
 }
@@ -3940,6 +3950,7 @@ local function tradeLocalInventory()
 end
 state.ReadTradeInventory = tradeLocalInventory
 state.ReadTradeStock = function(requests)
+    if not state.localOnly and not state.initialInventoryPublished then return nil, "Menunggu inventory pertama diterima web" end
     local inventory, reason = tradeLocalInventory()
     if not inventory then return nil, reason end
     -- Capture live stock on every probe. No previous inventory can authorize a
@@ -3964,6 +3975,7 @@ state.ReadTradeStock = function(requests)
     return Core.tradeStock(flat,catalog,requests,checkpoint)
 end
 state.PrepareTrade = function(targetId, requests)
+    if not state.localOnly and not state.initialInventoryPublished then return false, "Tunggu inventory pertama selesai dibaca dan diterima web" end
     local target = tonumber(targetId) and Players:GetPlayerByUserId(tonumber(targetId))
     if not target or target == player then return false, "Pilih player target yang masih berada di server" end
     local inventory, err = tradeLocalInventory()
@@ -4679,10 +4691,7 @@ end
 local function rowSignature(rows)
     local parts = {}
     for _, row in ipairs(rows) do
-        local weights = {}
-        for weight, quantity in pairs(row.weightCounts or {}) do weights[#weights + 1] = weight .. "=" .. quantity end
-        table.sort(weights)
-        table.insert(parts, row.key .. ":" .. tostring(row.qty) .. ":" .. row.icon .. ":" .. tostring(row.resolved) .. ":" .. tostring(row.minWeight) .. ":" .. tostring(row.maxWeight) .. ":" .. tostring(row.favoriteQty) .. ":" .. tostring(row.lockedQty) .. ":" .. table.concat(row.instances, ",") .. ":" .. table.concat(weights, ","))
+        table.insert(parts, row.key .. ":" .. tostring(row.qty) .. ":" .. row.icon .. ":" .. tostring(row.resolved) .. ":" .. tostring(row.minWeight) .. ":" .. tostring(row.maxWeight) .. ":" .. tostring(row.favoriteQty) .. ":" .. tostring(row.lockedQty) .. ":" .. table.concat(row.instances, ","))
     end
     return table.concat(parts, "\n")
 end
@@ -5416,11 +5425,12 @@ do
         policy.targets = type(value.targets) == "table" and value.targets or {}
         policy.items = type(value.items) == "table" and value.items or {}
         policy.completed, policy.cursor, policy.running, policy.lookupStarted = {}, 1, nil, nil
-        policy.status = policy.enabled and "Menunggu username target masuk server" or "Auto Trade nonaktif"
+        policy.status = policy.enabled and ((state.localOnly or state.initialInventoryPublished)
+            and "Menunggu username target masuk server" or "Menunggu inventory pertama diterima web") or "Auto Trade nonaktif"
     end
     spawnTask(function()
         while state.alive do
-            if policy.enabled then
+            if policy.enabled and (state.localOnly or state.initialInventoryPublished) then
                 if policy.running and state.autoTrade ~= policy.running then
                     local finished = policy.running
                     policy.running = nil
@@ -5515,6 +5525,11 @@ do
         end
         if value.phase == "probe" then
             spawnTask(function()
+                while state.alive and job == record and not record.done and not state.localOnly and not state.initialInventoryPublished do
+                    record.report.message = "Menunggu inventory pertama diterima web"
+                    task.wait(0.2)
+                end
+                if not state.alive or job ~= record or record.done then return end
                 local ok, stocks, reason = pcall(state.ReadTradeStock, value.items)
                 if job ~= record or record.done then return end
                 record.report.status = ok and stocks and "ready" or "failed"
@@ -5537,7 +5552,10 @@ do
         while state.alive do
             if job and not job.done and job.phase == "send" then
                 local record = job
-                if record.ctx then
+                if not state.localOnly and not state.initialInventoryPublished then
+                    record.report.message = "Menunggu inventory pertama diterima web"
+                    record.lookupDeadline = os.clock() + 60
+                elseif record.ctx then
                     if state.autoTrade ~= record.ctx then progress(record, record.ctx, true, state.tradeMessage); record.done = true; record.ctx = nil end
                 elseif os.clock() >= record.lookupDeadline then
                     record.done = true; record.report.status = "skipped"
@@ -5585,7 +5603,7 @@ else
     local upload, registered, lastVersion, lastFull, failures, initialComplete = nil, false, nil, 0, 0, false
     local lastTradeStockRevision = 0
     local previousReport, reportRevision, supportsDelta = nil, 0, false
-    local lastReconcile = 0
+    local lastReconcile, lastDetailRevision = 0, nil
     local reportBudget = Core.workCheckpoint(task.wait, os.clock, 0.002)
     local function reportCheckpoint() (state.sharedCheckpoint or reportBudget)() end
     local seenCommands, receipts, acknowledged = {}, {}, {}
@@ -5760,11 +5778,13 @@ else
                 assert(type(args.enabled) == "boolean", "Status Auto Accept tidak valid.")
                 state.autoReceiveDesired = true
                 state.WakeTradeControl()
-                receipt.ok = true; receipt.message = "Auto Accept aktif otomatis sejak script dijalankan."
+                receipt.ok = true; receipt.message = (state.localOnly or state.initialInventoryPublished)
+                    and "Auto Accept disiapkan otomatis." or "Auto Accept menunggu inventory pertama diterima web."
             elseif command.action == "trade_stop" then
                 state.automation.enabled = false; state.automation.status = "Dihentikan dari website"
                 state.StopAutoTrade("Dihentikan dari website"); receipt.ok = true; receipt.message = state.tradeMessage
             elseif command.action == "trade_plan" or command.action == "trade_start" then
+                if not state.localOnly and not state.initialInventoryPublished then receipt.message = "Menunggu inventory pertama diterima web"; return end
                 if state.autoTrade then receipt.message = "Trade masih aktif; hentikan terlebih dahulu"; return end
                 local target, selection = tonumber(args.targetUserId), args.items
                 if type(selection) ~= "table" then receipt.message = "Pilihan item kosong"; return end
@@ -5816,7 +5836,7 @@ else
     local function metadata(snapshot)
         local ctx = state.autoTrade
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId, gameId = game.GameId,
-            jobId = game.JobId, version = "rennstats/1.25", source = state.source, status = state.status,
+            jobId = game.JobId, version = "rennstats/1.26", source = state.source, status = state.status,
             paused = state.paused, lastError = state.lastError, catalogReady = state.catalogReady,
             playerStats = snapshot and snapshot.playerStats or state.playerStats,
             equipment = snapshot and snapshot.equipment or {},
@@ -5828,13 +5848,14 @@ else
     local function briefMetadata()
         local snapshot = state.snapshot
         return {username = player.Name, displayName = player.DisplayName, avatar = state.avatar, placeId = game.PlaceId,
-            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.25",
+            gameId = game.GameId, jobId = game.JobId, version = "rennstats/1.26",
             playerStats = snapshot and snapshot.playerStats or state.playerStats, equipment = snapshot and snapshot.equipment or {},
             progress = {phase = not snapshot and "Mengambil inventori" or state.DataReady() and "Siap" or "Memetakan informasi item",
                 complete = state.DataReady()}}
     end
     local lastControl = 0
     local function fastTrade()
+        if not state.localOnly and not state.initialInventoryPublished then return false end
         return state.autoTrade ~= nil or state.autoReceive ~= nil or state.pendingTradeAccept ~= nil
             or state.WebTradeActive() or os.clock() < (state.tradeFastUntil or 0)
     end
@@ -5860,7 +5881,8 @@ else
     end
     local function resetRegistration()
         registered, upload, lastVersion, initialComplete = false, nil, nil, false
-        previousReport, reportRevision = nil, 0
+        previousReport, reportRevision, lastDetailRevision = nil, 0, nil
+        state.initialInventoryPublished = false
         state.automation.enabled = false
         state.StopAutoTrade("Sesi web kedaluwarsa; Auto Trade dihentikan")
         state.SetAutoReceive(false)
@@ -5899,6 +5921,16 @@ else
             end
         end
     end)
+    -- Statistics publish only after the base inventory is visible on the web.
+    spawnTask(function()
+        while state.alive do
+            if state.initialInventoryPublished and registered and state.SendStatistics then
+                local ok, reason = pcall(state.SendStatistics)
+                if not ok then state.statisticsError = tostring(reason) end
+                task.wait(60)
+            else task.wait(0.2) end
+        end
+    end)
     spawnTask(function()
         if not url:match("^https://[^/]+") or key == "" or type(requestFn) ~= "function" then
             state.transport.status = "Atur URL HTTPS dan Key dari website; executor memerlukan request/http_request"
@@ -5912,12 +5944,11 @@ else
                     consume(hello); registered = true
                     state.autoReceiveDesired = true
                 end
-                pollControl()
-                if state.SendStatistics then state.SendStatistics() end
                 local progressDue = not initialComplete and (lastVersion == nil or state.revision ~= lastVersion or state.DataReady())
                 local tradeDue = (state.tradeStockRevision or 0) > lastTradeStockRevision
                 local changedDue = supportsDelta and state.revision ~= lastVersion
-                if (upload or state.PublishReady() and (progressDue or tradeDue or changedDue or os.clock() - lastFull >= 600)) and (not state.paused or tradeDue) then
+                local detailDue = state.initialInventoryPublished == true and lastVersion ~= nil and lastDetailRevision ~= state.revision
+                if (upload or state.PublishReady() and (progressDue or tradeDue or changedDue or detailDue or os.clock() - lastFull >= 600)) and (not state.paused or tradeDue) then
                     if not upload then
                         if state.busy and not (state.snapshot and state.snapshot.isolated) then return end
                         local snapshot, revision, generation = state.snapshot, state.revision, state.inputGeneration or 0
@@ -5934,6 +5965,12 @@ else
                         if not inventory then return end
                         if not isolated and (state.busy or state.snapshot ~= snapshot or state.revision ~= revision
                             or generation ~= (state.inputGeneration or 0) or not state.PublishReady()) then return end
+                        local includeDetails = state.initialInventoryPublished == true and lastVersion ~= nil
+                        if includeDetails then
+                            inventory = Core.publishWeightDetails(inventory, completed and completed.flat.items, reportCheckpoint)
+                        end
+                        if not isolated and (state.busy or state.snapshot ~= snapshot or state.revision ~= revision
+                            or generation ~= (state.inputGeneration or 0) or not state.PublishReady()) then return end
                         local encodeStarted = os.clock()
                         local report = {inventory = inventory, choices = available, metadata = metadata(snapshot), revision=reportRevision+1,
                             capturedAt = snapshot.capturedAt or state.capturedAt, tradeStockRevision = snapshot.tradeStockRevision or 0, schema = "rennstats/v1"}
@@ -5942,10 +5979,11 @@ else
                         local chunks, bytes = Core.jsonChunks(payload,function(value) return HttpService:JSONEncode(value) end,reportCheckpoint)
                         state.reportEncodeMs = (os.clock() - encodeStarted) * 1000; state.reportBytes = bytes
                         upload = {id = HttpService:GenerateGUID(false), chunks = chunks, version = revision, part = 1,
-                            total = #chunks, report=report, full=full, complete = inventory.mappingComplete == true, stockRevision = snapshot.tradeStockRevision or 0}
+                            total = #chunks, report=report, full=full, complete = inventory.mappingComplete == true,
+                            baseReady = #inventory.rows > 0 or inventory.sourceTotal == 0,
+                            details = includeDetails, stockRevision = snapshot.tradeStockRevision or 0}
                     end
                     while state.alive and registered and upload and upload.part <= upload.total do
-                        if os.clock() - lastControl >= 5 then pollControl() end
                         if not registered or not upload then return end
                         local currentUpload, part = upload, upload.part
                         local response = post({action = "upload", uploadId = upload.id, part = part, total = upload.total,
@@ -5966,7 +6004,11 @@ else
                         lastTradeStockRevision = upload.stockRevision or 0
                         previousReport = upload.report; reportRevision = upload.report.revision
                         if supportsDelta and committed.inventoryRevision and committed.inventoryRevision ~= reportRevision then
-                            previousReport = nil; lastVersion = nil
+                            previousReport = nil; lastVersion = nil; lastDetailRevision = nil
+                        end
+                        if lastVersion ~= nil then
+                            if upload.baseReady then state.initialInventoryPublished = true end
+                            if upload.details then lastDetailRevision = upload.version end
                         end
                         if upload.full then lastReconcile = os.clock() end
                         initialComplete = initialComplete or upload.complete; upload = nil
@@ -5984,19 +6026,19 @@ else
                 state.lastError = tostring(err)
                 local code = type(err) == "table" and err.status or nil
                 if code == 412 then
-                    previousReport, upload, lastVersion = nil, nil, nil
+                    previousReport, upload, lastVersion, lastDetailRevision = nil, nil, nil, nil
                     reportRevision = math.max(reportRevision, err.revision or 0)
                     initialComplete = false
                 end
                 if code == 409 then
                     if err.reason ~= "upload_restart" then state.Close({silent = true}); return end
-                    previousReport, upload, lastVersion = nil, nil, nil
+                    previousReport, upload, lastVersion, lastDetailRevision = nil, nil, nil, nil
                     initialComplete = false
                 end
                 if code == 410 then resetRegistration() end
                 if code == 401 or code == 403 then state.Close({silent = true}); return end
             end
-            task.wait(math.min(60, 10 * 2 ^ failures))
+            task.wait(not state.initialInventoryPublished and failures == 0 and 0.2 or math.min(60, 10 * 2 ^ failures))
         end
     end)
 end
@@ -6004,7 +6046,7 @@ end
 state.autoReceiveDesired = true
 spawnTask(function()
     while state.alive do
-        if state.autoReceiveDesired and not state.RestoreTradeClient then
+        if (state.localOnly or state.initialInventoryPublished) and state.autoReceiveDesired and not state.RestoreTradeClient then
             local ok, reason = pcall(state.SetAutoReceive, true)
             if not ok then
                 state.autoReceiveDesired = true
